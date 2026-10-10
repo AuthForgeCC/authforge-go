@@ -12,9 +12,11 @@ Official Go SDK for [AuthForge](https://authforge.cc). Activate a license online
 
 Separately, for machines that can **never** reach the internet, an operator can mint a signed **offline license file (`.authforge`)** in the AuthForge dashboard or Developer API. The SDK verifies it locally with your app public key: see [Offline license files](#offline-license-files-authforge).
 
+For apps sold as a one-time purchase, **self-serve offline activation** lets the end user turn a license key into a lifetime, HWID-bound `.authforge` file with one online call from the app (`ActivateOffline`); after that the app runs from the file with no network: see [Self-serve offline activation](#self-serve-offline-activation).
+
 ## Features
 
-Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, and `offline.go` today:
+Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offline.go`, and `offline_activate.go` today:
 
 - **License activation** via `POST /auth/validate`, returning a signed `LoginResult`.
 - **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
@@ -25,6 +27,7 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, and `of
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `HwidCount` / `MaxHwidSlots` are surfaced on `LoginResult`. A shared (unlimited-seat) key skips per-device binding.
 - **Grace period by default, online check-ins opt-in** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
 - **Offline license files (`.authforge`)**: `LoginFromFile` / `VerifyLicenseFile` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
+- **Self-serve offline activation**: `ActivateOffline(licenseKey, path)` exchanges a key for a lifetime, HWID-bound `.authforge` file in one online call, verifies it locally, writes it atomically and starts an offline session.
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration** control via `SessionTTL`, with server-side clamping to `[1h, 7d]`.
 - **App variables / license variables** for feature flags and tiered licensing.
@@ -36,10 +39,10 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, and `of
 The module is **`github.com/AuthForgeCC/authforge-go`**. With a released version tag on GitHub, add it like any other public module:
 
 ```bash
-go get github.com/AuthForgeCC/authforge-go@v1.4.1
+go get github.com/AuthForgeCC/authforge-go@v1.5.0
 ```
 
-Pin a **`v1.x.y` tag you have pushed** (for example **`@v1.4.1`**). Without an `@` suffix, `go get` resolves **`@latest`** once the proxy has indexed the tag.
+Pin a **`v1.x.y` tag you have pushed** (for example **`@v1.5.0`**). Without an `@` suffix, `go get` resolves **`@latest`** once the proxy has indexed the tag.
 
 ### Local module with `replace` (forks, air-gapped builds, or hacking on the SDK)
 
@@ -117,7 +120,7 @@ To enable online check-ins instead, add `OnlineHeartbeat: true` (and optionally 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `AppID` | `string` | required | App ID from dashboard |
-| `AppSecret` | `string` | required for online APIs; empty for `LoginFromFile` only | App secret from dashboard. Do not ship it in air-gapped binaries. |
+| `AppSecret` | `string` | required for online APIs (including `ActivateOffline`); empty for `LoginFromFile` only | App secret from dashboard. Do not ship it in air-gapped binaries. |
 | `PublicKey` | `string` | required* | App Ed25519 public key (base64) from dashboard. Accepts a comma-separated trust list. *Required unless `PublicKeys` is set. |
 | `PublicKeys` | `[]string` | optional | Rotation set of trusted Ed25519 public keys. When non-empty, takes precedence over `PublicKey`; the SDK trusts a signature matching **any** entry (see [Key rotation](#key-rotation)). |
 | `OnlineHeartbeat` | `bool` | `false` | Enables online check-ins: periodic `POST /auth/heartbeat` for fast revocation and concurrent-use detection. When `false`, the SDK relies on the grace period. |
@@ -210,6 +213,69 @@ Collect the HWID from the same SDK build that will load the file: fingerprints a
 
 File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors.
 
+## Self-serve offline activation
+
+For apps sold as a one-time purchase that should run offline after a single online step. The end user enters their license key once. `ActivateOffline(licenseKey, path)` calls `POST /auth/offline/activate` with the same HWID and nonce handling as `Login`; the server checks the key, binds a seat and returns a lifetime `.authforge` file bound to this machine. The SDK verifies the file with your public key(s), app id and the local HWID **before** writing anything, writes it to `path` atomically (temp file + rename, parent directories created), and starts an offline session exactly as `LoginFromFile` does (`SessionKindOffline`, variables and `OfflineLicense()` populated, no background checks). Every later launch runs from the file with no network and no credits.
+
+This is a separate mode from [air-gapped offline files](#offline-license-files-authforge):
+
+- **It needs the App Secret**, because activation is an online call. Air-gapped builds that only call `LoginFromFile` still ship without it.
+- The app owner must turn on self-serve activation for the app (dashboard app settings, or `offlineSelfServe` on `PUT /v1/apps/{appId}`). The license must be perpetual (no expiry) and seat-limited (not a shared key).
+- **Billing: each new machine costs the app owner 2 credits**, once. The same machine re-activating (reinstall, deleted file) gets the identical file back for free. A refused activation costs nothing.
+- A license can produce files for at most `maxHwidSlots` distinct machines, ever. HWID resets do not free these machine slots; only the vendor can release one.
+- **A refund, chargeback or revoke disables the license online but cannot reach files already issued.** A lifetime file keeps working.
+
+```go
+const licensePath = "license.authforge" // for example under os.UserConfigDir()
+
+client, err := authforge.New(authforge.Config{
+	AppID:     "YOUR_APP_ID",
+	AppSecret: "YOUR_APP_SECRET", // required for ActivateOffline
+	PublicKey: "YOUR_PUBLIC_KEY",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// Every launch: run from the file when it is there and valid for this machine.
+if _, err := client.LoginFromFile(licensePath); err != nil {
+	// No file yet, or it fails (for example ErrOfflineHwidMismatch after a hardware change).
+	key := promptForLicenseKey() // your UI
+	if err := client.ActivateOffline(key, licensePath); err != nil {
+		switch {
+		case errors.Is(err, authforge.ErrOfflineActivationLimitReached):
+			showError("This license is already activated on all the machines it allows. Please contact the vendor.")
+		case errors.Is(err, authforge.ErrHwidMismatch):
+			showError("This license has no free seat for this machine.")
+		case errors.Is(err, authforge.ErrInvalidKey), errors.Is(err, authforge.ErrRevoked), errors.Is(err, authforge.ErrExpired):
+			showError("That license key is not valid.")
+		case authforge.IsTransient(err):
+			showError("Activation is unavailable right now (" + authforge.ErrorCode(err) + "). Please try again later.")
+		default:
+			showError("Activation failed (" + authforge.ErrorCode(err) + ").")
+		}
+		return
+	}
+}
+// Authenticated offline: client.GetSessionKind() == authforge.SessionKindOffline
+fmt.Println(client.LicenseVariables())
+```
+
+Errors are `*authforge.Error` values. The activation-specific codes are all fatal (`IsFatal()`):
+
+| Code | Sentinel (`errors.Is`) | Meaning |
+|---|---|---|
+| `offline_activation_disabled` | `ErrOfflineActivationDisabled` | The app owner has not enabled self-serve activation |
+| `offline_activation_requires_perpetual` | `ErrOfflineActivationRequiresPerpetual` | The license has an expiry; only perpetual licenses can self-serve |
+| `offline_activation_requires_seats` | `ErrOfflineActivationRequiresSeats` | Shared (unlimited-seat) keys cannot self-serve |
+| `offline_activation_limit_reached` | `ErrOfflineActivationLimitReached` | Every machine slot on the license is used; tell the user to contact the vendor |
+| `hwid_mismatch` | `ErrHwidMismatch` | No free seat for this machine |
+| `offline_file_rejected` | `ErrOfflineFileRejected` | The returned file failed local verification; the verifier's reason (`bad_signature`, `wrong_app`, `hwid_mismatch`, ...) is in the message and in `authforge.OfflineErrorCode(err)`. Check `PublicKey` / `AppID` |
+
+Every other code (`invalid_key`, `revoked`, `no_credits`, `rate_limited`, `system_error`, ...) keeps its usual meaning and classification. A success response without a file is `unexpected_response` (transient); a local write failure is `file_write_failed` (transient; retrying is free because the same machine gets the same file back). `rate_limited` and network failures are retried as for `Login`.
+
+On any failure nothing is written, an existing file at `path` is left untouched, the client is not authenticated, `OnFailure` is not called and the process is never exited. Pass `path` as `""` to authenticate without saving the file. `LoginFromFile` echoes its failures to `OnFailure` as `offline_login_failed: <code>`, so if your `OnFailure` ends the app, leave it unset in this mode (offline sessions have no background checks).
+
 ## Migrating from HeartbeatMode
 
 `Config.HeartbeatMode` is deprecated but still works:
@@ -236,6 +302,7 @@ authforge.Config{ /* ... */ }
 
 - **1 `Login` or `ValidateLicense` call = 1 credit** (one `/auth/validate` debit each).
 - **10 online check-ins on the same license = 1 credit** (debited every 10th successful check-in). The grace period costs nothing after activation.
+- **1 new offline activation (`ActivateOffline`) = 2 credits**, charged to the app owner once per machine. Re-activating the same machine is free, and so are `LoginFromFile` / `VerifyLicenseFile`.
 
 This means a session-style app running for 6 hours at a 15-minute check-in interval burns ~1 validation + ~24 check-ins = ~3.4 credits/day. `/auth/heartbeat` is limited to 6 requests/minute per license key, so keep intervals at 10 seconds or higher and choose cadence based on revocation speed needs (they always land on the **next** check-in).
 
@@ -248,6 +315,7 @@ This means a session-style app running for 6 hours at a 15-minute check-in inter
 | `SelfBan(...)` | `(map[string]interface{}, error)` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only) |
 | `LoginFromFile(pathOrText string)` | `(*OfflineLicense, error)` | Authorizes from an offline `.authforge` file with no network; never starts background checks; errors are `ErrOffline*` sentinels and are echoed to `OnFailure` as `offline_login_failed: <code>` |
 | `VerifyLicenseFile(pathOrText string)` | `(*OfflineLicense, error)` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
+| `ActivateOffline(licenseKey, path string)` | `error` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file, verified locally, written atomically to `path` (skipped when `""`), then an offline session as with `LoginFromFile`. Requires `AppSecret` |
 | `OfflineLicense()` | `*OfflineLicense` | The offline file in use (`JTI`, `ExpiresAt`, `HwidPolicy`, …) or `nil` |
 | `GetSessionKind()` | `SessionKind` | `SessionKindOnline`, `SessionKindOffline`, or `SessionKindNone` when logged out |
 | `HWID()` | `string` | The HWID this client sends (or `HWIDOverride`); customers share it to receive a bound file |

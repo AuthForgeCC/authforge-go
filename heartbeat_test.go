@@ -742,7 +742,11 @@ func TestHeartbeatFailureForReplacedSessionIsDropped(t *testing.T) {
 }
 
 func TestIsTransientClassification(t *testing.T) {
-	definitive := []string{"revoked", "expired", "hwid_mismatch", "blocked", "session_expired", "malformed_request", "app_disabled", "invalid_app", "signature_mismatch"}
+	definitive := []string{
+		"revoked", "expired", "hwid_mismatch", "blocked", "session_expired", "malformed_request", "app_disabled", "invalid_app", "signature_mismatch",
+		"offline_activation_disabled", "offline_activation_requires_perpetual", "offline_activation_requires_seats",
+		"offline_activation_limit_reached", "offline_file_rejected",
+	}
 	transient := []string{
 		"network_error", "timeout", "rate_limited", "system_error", "server_error",
 		"no_credits", "demo_quota_exceeded", "app_burn_cap_reached", "bad_request", "invalid_key",

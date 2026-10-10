@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0
+
+### Added
+
+- **Self-serve offline activation: `client.ActivateOffline(licenseKey, path string) error`.** One online call to `POST /auth/offline/activate` (same HWID, nonce generator, retry policy and timeouts as `Login`) returns a lifetime, HWID-bound `.authforge` file. The SDK verifies it with the configured public key(s), app id and local HWID before writing it to `path` atomically (temp file in the same directory + rename, parent directories created; skipped when `path` is `""`), then authenticates exactly as `LoginFromFile` (`SessionKindOffline`, variables, `OfflineLicense()`, no background checks). Requires `AppSecret`. On failure nothing is written, an existing file is untouched, the client stays unauthenticated and `OnFailure` is not called.
+- **New fatal codes and sentinels:** `offline_activation_disabled` (`ErrOfflineActivationDisabled`), `offline_activation_requires_perpetual` (`ErrOfflineActivationRequiresPerpetual`), `offline_activation_requires_seats` (`ErrOfflineActivationRequiresSeats`), `offline_activation_limit_reached` (`ErrOfflineActivationLimitReached`), and the SDK-local `offline_file_rejected` (`ErrOfflineFileRejected`) for a returned file that fails local verification; the verifier's reason is in the message and `errors.Is` also matches the `ErrOffline*` verifier sentinel. A success response without a file is `unexpected_response` (transient); a local write failure is `file_write_failed` (transient).
+- Billing: 1 new offline activation = 2 credits, charged to the app owner; re-activating the same machine is free.
+- Conformance tests against the shared `self_serve_activation_vectors.json`.
+
 ## 1.4.1
 
 ### Fixes

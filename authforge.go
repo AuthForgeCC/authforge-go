@@ -39,6 +39,15 @@ var (
 	ErrBadRequest            = errors.New("authforge: bad request")
 	ErrServerError           = errors.New("authforge: server error")
 	ErrSignatureMismatch     = errors.New("authforge: signature verification failed")
+	// Self-serve offline activation (ActivateOffline) refusals.
+	ErrOfflineActivationDisabled          = errors.New("authforge: offline activation disabled for this app")
+	ErrOfflineActivationRequiresPerpetual = errors.New("authforge: offline activation requires a perpetual license")
+	ErrOfflineActivationRequiresSeats     = errors.New("authforge: offline activation requires a seat-limited license")
+	ErrOfflineActivationLimitReached      = errors.New("authforge: offline activation machine limit reached")
+	// ErrOfflineFileRejected is returned by ActivateOffline when the file the
+	// server sent fails local verification. The verifier's reason is in the
+	// message, and errors.Is also matches the ErrOffline* verifier sentinel.
+	ErrOfflineFileRejected = errors.New("authforge: offline activation file rejected")
 	// ErrOfflineSession is returned by SelfBan when the client authenticated
 	// with LoginFromFile and no explicit license key / session token was
 	// given: an offline session has no server session and never phones home.
@@ -64,6 +73,12 @@ var serverErrorSentinels = map[string]error{
 	"demo_quota_exceeded":     nil,
 	"server_error":            ErrServerError,
 	"system_error":            ErrServerError,
+
+	"offline_activation_disabled":           ErrOfflineActivationDisabled,
+	"offline_activation_requires_perpetual": ErrOfflineActivationRequiresPerpetual,
+	"offline_activation_requires_seats":     ErrOfflineActivationRequiresSeats,
+	"offline_activation_limit_reached":      ErrOfflineActivationLimitReached,
+	"offline_file_rejected":                 ErrOfflineFileRejected,
 }
 
 // Codes where AuthForge definitively rejected the session or license. Every
@@ -82,6 +97,12 @@ var definitiveErrorCodes = map[string]struct{}{
 	"app_disabled":       {},
 	"invalid_app":        {},
 	"signature_mismatch": {},
+
+	"offline_activation_disabled":           {},
+	"offline_activation_requires_perpetual": {},
+	"offline_activation_requires_seats":     {},
+	"offline_activation_limit_reached":      {},
+	"offline_file_rejected":                 {},
 }
 
 // errSessionReplaced reports a check-in whose session was logged out or
@@ -119,15 +140,17 @@ func (e *Error) Unwrap() []error {
 
 // IsTransient reports whether retrying later can succeed: every code except
 // the definitive revoked, expired, hwid_mismatch, blocked, session_expired,
-// malformed_request, app_disabled, invalid_app and signature_mismatch.
-// Unknown codes are transient.
+// malformed_request, app_disabled, invalid_app, signature_mismatch, the
+// offline_activation_* refusals and offline_file_rejected. Unknown codes are
+// transient.
 func (e *Error) IsTransient() bool {
 	return isTransientCode(e.Code)
 }
 
 // IsFatal reports whether AuthForge definitively rejected the session or
 // license (revoked, expired, hwid_mismatch, blocked, session_expired,
-// malformed_request, app_disabled, invalid_app, signature_mismatch).
+// malformed_request, app_disabled, invalid_app, signature_mismatch, the
+// offline_activation_* refusals, offline_file_rejected).
 func (e *Error) IsFatal() bool {
 	return !e.IsTransient()
 }
