@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.0 (unreleased)
+
+### Breaking
+
+- **HWID v2: the HWID is now derived from the OS machine id.** `hwid = lowercase_hex(sha256("authforge-hwid-v2|" + appId + "|" + machineId))`. Sources, first valid wins: macOS `IOPlatformUUID` (`/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice`), Linux `/etc/machine-id` then `/var/lib/dbus/machine-id`, Windows `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (64-bit registry view via `reg.exe /reg:64`). The id is trimmed, lowercased and must be 8-128 chars of `[0-9a-f-]` and not all zeros. When no valid OS id is readable the SDK falls back to `"legacy:" + <the pre-2.0 fingerprint>` (hostname + OS + arch + MAC). `HWIDOverride` is unchanged and still sent verbatim.
+- **Every bound HWID changes once on upgrade.** Online: devices rebind into a free slot on the next `Login`, or need an HWID reset when the license has none. Offline `.authforge` files bound to the old HWID fail with `hwid_mismatch` and must be re-issued.
+- HWIDs are now identical across all AuthForge SDKs (C++, C#, Go, Node, Python, Rust) for the same app and machine, and differ between apps on the same machine.
+- Containers without a unique `/etc/machine-id` (all replicas share one baked into the image) should set `HWIDOverride`.
+- Conformance tests against the shared `hwid_vectors.json`.
+
 ## 1.5.0
 
 ### Added

@@ -396,7 +396,7 @@ func New(cfg Config) (*Client, error) {
 
 	resolvedHWID := strings.TrimSpace(cfg.HWIDOverride)
 	if resolvedHWID == "" {
-		resolvedHWID = generateHWID()
+		resolvedHWID = generateHWID(strings.TrimSpace(cfg.AppID))
 	}
 
 	client := &Client{

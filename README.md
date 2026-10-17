@@ -22,7 +22,7 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offlin
 - **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
 - **Key rotation**: configure `PublicKey` (single key or comma-separated string) and/or `PublicKeys` (rotation set). The SDK trusts a signature that matches **any** configured key, so you can roll the server-side signing key without breaking deployed clients.
 - **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
-- **HWID fingerprinting**: deterministic device hash from hostname + OS + arch + MAC, with graceful fallback.
+- **HWID v2**: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id` or `/var/lib/dbus/machine-id`, Windows `MachineGuid` from the 64-bit registry view), falling back to the legacy fingerprint (hostname + OS + arch + MAC) only when no OS id is readable. Every AuthForge SDK derives the same HWID for the same app and machine; conformance is pinned by `hwid_vectors.json`. In containers without a unique `/etc/machine-id`, use `HWIDOverride`.
 - **`HWIDOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `HwidCount` / `MaxHwidSlots` are surfaced on `LoginResult`. A shared (unlimited-seat) key skips per-device binding.
 - **Grace period by default, online check-ins opt-in** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
@@ -131,7 +131,7 @@ To enable online check-ins instead, add `OnlineHeartbeat: true` (and optionally 
 | `OnHeartbeatFailure` | `func(err *authforge.Error)` | `nil` | Receives background check failures instead of `OnFailure`, with `err.Code` and `err.IsTransient()` / `err.IsFatal()`. See [Background check failures](#background-check-failures) |
 | `RequestTimeout` | `time.Duration` | `15 * time.Second` | HTTP timeout per request |
 | `SessionTTL` | `time.Duration` | `0` (server default: 24h) | The grace period duration: requested session token lifetime. Server clamps to `[1h, 7d]`; out-of-range values are silently clamped. Online check-ins refresh the session while preserving the requested TTL. |
-| `HWIDOverride` | `string` | `""` | Optional custom hardware/subject identifier. When non-empty, the SDK sends this value instead of generated device fingerprint data. |
+| `HWIDOverride` | `string` | `""` | Optional custom hardware/subject identifier. When non-empty, the SDK sends this value instead of the generated HWID. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -207,11 +207,11 @@ fmt.Println("Offline license OK; expires:", lic.ExpiresAt) // nil pointer = life
 fmt.Println(client.LicenseVariables())
 ```
 
-Collect the HWID from the same SDK build that will load the file: fingerprints are not portable across SDKs or languages. After `LoginFromFile`, `GetSessionKind()` returns `SessionKindOffline` (`SessionKindOnline` after `Login`, `SessionKindNone` when logged out).
+HWIDs are identical across AuthForge SDKs for the same app id and machine (HWID v2), so an HWID collected with any SDK can bind a file loaded by this one. After `LoginFromFile`, `GetSessionKind()` returns `SessionKindOffline` (`SessionKindOnline` after `Login`, `SessionKindNone` when logged out).
 
 `authforge.VerifyLicenseFile(text, opts)` (package function) and `client.VerifyLicenseFile(pathOrText)` perform the same checks without touching client state. Errors are sentinels for `errors.Is`, in check order: `ErrOfflineBadArmor`, `ErrOfflineBadSignature`, `ErrOfflineUnsupportedVersion`, `ErrOfflineMalformedPayload`, `ErrOfflineWrongApp`, `ErrOfflineExpired`, `ErrOfflineHwidMismatch`; `authforge.OfflineErrorCode(err)` maps them to the cross-SDK codes. `LoginFromFile` also reports `offline_login_failed: <code>` through `OnFailure`.
 
-File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors.
+File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors. HWID derivation is covered by the shared `hwid_vectors.json`.
 
 ## Self-serve offline activation
 
