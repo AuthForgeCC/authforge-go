@@ -97,7 +97,9 @@ func parseRegQueryMachineGUID(output string) (string, bool) {
 func runMachineIDCommand(name string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), machineIDCommandTimeout)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	hideCommandWindow(cmd)
+	output, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
