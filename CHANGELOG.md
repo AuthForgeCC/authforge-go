@@ -1,9 +1,10 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0
 
 ### Breaking
 
+- **The module path is now `github.com/AuthForgeCC/authforge-go/v2`.** Go requires the major version in the module path from v2 on. Update imports to `"github.com/AuthForgeCC/authforge-go/v2"` (the package name is still `authforge`) and install with `go get github.com/AuthForgeCC/authforge-go/v2@v2.0.0`. 1.x stays available at the old path.
 - **HWID v2: the HWID is now derived from the OS machine id.** `hwid = lowercase_hex(sha256("authforge-hwid-v2|" + appId + "|" + machineId))`. Sources, first valid wins: macOS `IOPlatformUUID` (`/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice`), Linux `/etc/machine-id` then `/var/lib/dbus/machine-id`, Windows `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (64-bit registry view via `reg.exe /reg:64`). The id is trimmed, lowercased and must be 8-128 chars of `[0-9a-f-]` and not all zeros. When no valid OS id is readable the SDK falls back to `"legacy:" + <the pre-2.0 fingerprint>` (hostname + OS + arch + MAC). `HWIDOverride` is unchanged and still sent verbatim.
 - **Every bound HWID changes once on upgrade.** Online: devices rebind into a free slot on the next `Login`, or need an HWID reset when the license has none. Offline `.authforge` files bound to the old HWID fail with `hwid_mismatch` and must be re-issued.
 - HWIDs are now identical across all AuthForge SDKs (C++, C#, Go, Node, Python, Rust) for the same app and machine, and differ between apps on the same machine.

@@ -29,7 +29,7 @@ There is a **third, separate** mode for apps sold as a one-time purchase: **self
 
 ## Installation
 
-Use **`go get github.com/AuthForgeCC/authforge-go@<tag>`** with a published semver tag (for example `@v1.5.0`). For a local checkout or vendored sources, use a `replace` directive or copy the `.go` files as described in the repository README.
+Use **`go get github.com/AuthForgeCC/authforge-go/v2@<tag>`** with a published semver tag (for example `@v2.0.0`; from v2 the module path ends in `/v2`). For a local checkout or vendored sources, use a `replace` directive or copy the `.go` files as described in the repository README.
 
 ## Minimal working integration
 
@@ -44,7 +44,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/AuthForgeCC/authforge-go"
+	"github.com/AuthForgeCC/authforge-go/v2"
 )
 
 func main() {
