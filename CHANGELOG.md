@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.1
+
+### Fixes
+
+- **The default (grace period) mode no longer ends every session at the first background check.** `Login` stored the response signature in lowercase, but a base64 signature is case-sensitive, so the local re-verification that runs every `HeartbeatInterval` (15 minutes by default) failed with a fatal `signature_mismatch` and cleared the session. This affected every app that uses the default mode: `OnHeartbeatFailure` / `OnFailure` reported a lost license one interval after each successful `Login`, and without a callback `IsAuthenticated()` silently turned `false`. Apps with `OnlineHeartbeat: true` were not affected.
+- **A request that is rate-limited and then succeeds on retry no longer fails with `nonce_mismatch`.** The SDK retries a `rate_limited` answer with a fresh nonce, but checked the response against the nonce of the first attempt, so the retry could never be accepted: `Login`, `ValidateLicense` and online check-ins failed with `nonce_mismatch` whenever the first attempt hit a rate limit. The response is now checked against the nonce that was actually sent.
+- **The request nonce can no longer be fixed from outside the app.** A hook meant for the SDK's own tests was compiled into every build: when a certain environment variable was set, the SDK sent its value instead of a random nonce. Anyone able to set environment variables for the app could therefore make it accept a previously recorded response. The environment is no longer read; every request uses a fresh random nonce. Nothing changes for apps that never set the variable.
+- **A signed response issued for another device or license is now rejected.** `Login` and `ValidateLicense` checked the signature and the nonce of the `/auth/validate` response but not who it was issued for, so a proxy between the app and AuthForge could serve many machines from one purchased license. The HWID and license key in the signed payload must now be exactly the ones the client sent (including `HWIDOverride`); otherwise the call fails with `ErrSignatureMismatch`, code `signature_mismatch` (fatal), message `authforge: signed response is for a different device or license`. Responses that do not carry these fields are accepted as before. Apps talking directly to AuthForge see no change.
+
+### Added
+
+- **Every API request carries `X-AuthForge-SDK: authforge-go/<version>`** (`/auth/validate`, `/auth/heartbeat`, `/auth/selfban`, `/auth/offline/activate`), so AuthForge can tell which SDK build made a request.
+
 ## 2.0.0
 
 ### Breaking

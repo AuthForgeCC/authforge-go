@@ -219,7 +219,7 @@ func TestInvalidHeartbeatModeStillErrors(t *testing.T) {
 }
 
 func TestValidateLicenseSuccessDoesNotStartHeartbeat(t *testing.T) {
-	t.Setenv("AUTHFORGE_SDK_TEST_NONCE", "nonce-validate-001")
+	pinNonce(t, "nonce-validate-001")
 	vectors := loadVectors(t)
 	var successCase vectorCase
 	for _, c := range vectors.Cases {

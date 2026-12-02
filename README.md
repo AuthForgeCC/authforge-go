@@ -22,6 +22,7 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offlin
 - **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
 - **Key rotation**: configure `PublicKey` (single key or comma-separated string) and/or `PublicKeys` (rotation set). The SDK trusts a signature that matches **any** configured key, so you can roll the server-side signing key without breaking deployed clients.
 - **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
+- **Response binding**: a `/auth/validate` response is accepted only when the HWID and license key in its signed payload are exactly the ones this client sent (including `HWIDOverride`). A correctly signed response issued for another device or license is rejected with `signature_mismatch`.
 - **HWID v2**: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id` or `/var/lib/dbus/machine-id`, Windows `MachineGuid` from the 64-bit registry view), falling back to the legacy fingerprint (hostname + OS + arch + MAC) only when no OS id is readable. Every AuthForge SDK derives the same HWID for the same app and machine; conformance is pinned by `hwid_vectors.json`. In containers without a unique `/etc/machine-id`, use `HWIDOverride`.
 - **`HWIDOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `HwidCount` / `MaxHwidSlots` are surfaced on `LoginResult`. A shared (unlimited-seat) key skips per-device binding.
@@ -32,6 +33,7 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offlin
 - **Grace period duration** control via `SessionTTL`, with server-side clamping to `[1h, 7d]`.
 - **App variables / license variables** for feature flags and tiered licensing.
 - **Automatic retries** for rate-limited and transient network failures, with a fresh nonce per retry.
+- **SDK identification**: every API request carries the header `X-AuthForge-SDK: authforge-go/<version>`.
 - **Returns errors instead of exiting**: unlike the Python/Node/C#/C++ SDKs, the Go SDK never calls `os.Exit`; `Login`/`ValidateLicense` return errors and background failures are reported through `OnFailure` / `OnHeartbeatFailure`, classified as transient or fatal.
 
 ## Installation
@@ -39,10 +41,10 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offlin
 The module is **`github.com/AuthForgeCC/authforge-go/v2`** (Go puts the major version in the module path from v2 on). With a released version tag on GitHub, add it like any other public module:
 
 ```bash
-go get github.com/AuthForgeCC/authforge-go/v2@v2.0.0
+go get github.com/AuthForgeCC/authforge-go/v2@v2.0.1
 ```
 
-Pin a **`v2.x.y` tag you have pushed** (for example **`@v2.0.0`**). 1.x releases stay available at the old path `github.com/AuthForgeCC/authforge-go`. Without an `@` suffix, `go get` resolves **`@latest`** once the proxy has indexed the tag.
+Pin a **`v2.x.y` tag you have pushed** (for example **`@v2.0.1`**). 1.x releases stay available at the old path `github.com/AuthForgeCC/authforge-go`. Without an `@` suffix, `go get` resolves **`@latest`** once the proxy has indexed the tag.
 
 ### Local module with `replace` (forks, air-gapped builds, or hacking on the SDK)
 
@@ -364,7 +366,7 @@ if err != nil {
 	case errors.Is(err, authforge.ErrServerError):
 		// system_error or server_error
 	case errors.Is(err, authforge.ErrSignatureMismatch):
-		// response signature mismatch
+		// response signature invalid, or signed for a different device or license
 	default:
 		// transport or unknown error
 	}

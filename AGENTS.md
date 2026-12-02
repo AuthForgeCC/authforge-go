@@ -29,7 +29,7 @@ There is a **third, separate** mode for apps sold as a one-time purchase: **self
 
 ## Installation
 
-Use **`go get github.com/AuthForgeCC/authforge-go/v2@<tag>`** with a published semver tag (for example `@v2.0.0`; from v2 the module path ends in `/v2`). For a local checkout or vendored sources, use a `replace` directive or copy the `.go` files as described in the repository README.
+Use **`go get github.com/AuthForgeCC/authforge-go/v2@<tag>`** with a published semver tag (for example `@v2.0.1`; from v2 the module path ends in `/v2`). For a local checkout or vendored sources, use a `replace` directive or copy the `.go` files as described in the repository README.
 
 ## Minimal working integration
 
@@ -157,6 +157,7 @@ Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits,
 Errors are `*authforge.Error` values: `authforge.ErrorCode(err)` gives the code and `authforge.IsTransient(err)` the classification. They also match the exported sentinel errors (`ErrInvalidApp`, `ErrInvalidKey`, `ErrAppBurnCapReached`, `ErrRevokeRequiresSession`, `ErrServerError`, and so on) with `errors.Is`. `bad_request`/`malformed_request` both map to `ErrBadRequest`, and `system_error`/`server_error` both map to `ErrServerError`.
 
 Notes:
+- `Login` / `ValidateLicense` also fail with the SDK-local `signature_mismatch` (`ErrSignatureMismatch`, fatal) when the response signature is invalid, or when the signed payload names a different HWID or license key than the client sent.
 - `replay_detected` is validate-only. `rate_limited` can be returned by `/auth/validate` and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - `/auth/heartbeat` returns `hwid_mismatch` when the HWID is no longer bound to the license (for example after an HWID reset) and `blocked` when the HWID/IP is blacklisted or not whitelisted.
 - When the grace period ends, the background check reports `session_expired` (`ErrSessionExpired`).

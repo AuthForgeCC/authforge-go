@@ -268,7 +268,7 @@ func TestHeartbeatDefinitiveCodesInvalidateSession(t *testing.T) {
 }
 
 func TestHeartbeatSignatureMismatchIsDefinitive(t *testing.T) {
-	t.Setenv("AUTHFORGE_SDK_TEST_NONCE", "nonce-validate-001")
+	pinNonce(t, "nonce-validate-001")
 	srv, calls := heartbeatServer(t, heartbeatReply{200, signedBody(vectorByID(t, "wrong_app_key"))})
 	h := newHeartbeatHarness(t, srv.URL)
 
@@ -449,7 +449,7 @@ func TestHeartbeatTransientFailureAfterTTLBecomesSessionExpired(t *testing.T) {
 }
 
 func TestHeartbeatSuccessAfterTransientFailureRefreshesSession(t *testing.T) {
-	t.Setenv("AUTHFORGE_SDK_TEST_NONCE", "nonce-heartbeat-001")
+	pinNonce(t, "nonce-heartbeat-001")
 	srv, _ := heartbeatServer(t,
 		heartbeatReply{500, failedBody("system_error")},
 		heartbeatReply{200, signedBody(vectorByID(t, "heartbeat_success"))},
@@ -666,7 +666,7 @@ func TestHeartbeatCallbackCanLogoutAndQueryAuth(t *testing.T) {
 
 // A check-in that succeeds after Logout must not write the session back.
 func TestLogoutDuringInFlightHeartbeatStaysLoggedOut(t *testing.T) {
-	t.Setenv("AUTHFORGE_SDK_TEST_NONCE", "nonce-heartbeat-001")
+	pinNonce(t, "nonce-heartbeat-001")
 	body := signedBody(vectorByID(t, "heartbeat_success"))
 	entered := make(chan struct{})
 	release := make(chan struct{})

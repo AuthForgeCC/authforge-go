@@ -22,6 +22,14 @@ import (
 
 const defaultAPIBaseURL = "https://auth.authforge.cc"
 
+// Every API request names the SDK and its version so the server can tell
+// client builds apart. The version is taken from activationRequestSDKTag,
+// the one place the release tooling stamps it.
+const (
+	sdkHeaderName  = "X-AuthForge-SDK"
+	sdkHeaderValue = "authforge-" + activationRequestSDKTag
+)
+
 var (
 	ErrInvalidApp            = errors.New("authforge: invalid app credentials")
 	ErrInvalidKey            = errors.New("authforge: invalid license key")
@@ -660,7 +668,7 @@ func (c *Client) validateOnce(licenseKey string, persistSession bool, invokeOnNe
 		return nil, err
 	}
 
-	return c.applySignedResponse(response, nonce, licenseKey, persistSession, true, "validate", 0)
+	return c.applySignedResponse(response, sentNonce(body, nonce), licenseKey, persistSession, true, "validate", 0)
 }
 
 func (c *Client) startHeartbeat() {
@@ -808,7 +816,7 @@ func (c *Client) serverHeartbeat(generation uint64) error {
 		return err
 	}
 
-	_, err = c.applySignedResponse(response, nonce, "", true, false, "heartbeat", generation)
+	_, err = c.applySignedResponse(response, sentNonce(body, nonce), "", true, false, "heartbeat", generation)
 	return err
 }
 
@@ -914,6 +922,16 @@ func (c *Client) applySignedResponse(
 		return nil, ErrSignatureMismatch
 	}
 
+	// A validly signed response for another machine or license must not be
+	// accepted, or one license could be relayed to any number of devices.
+	if isLogin && !payloadMatchesRequest(payload, c.hwid, licenseKey) {
+		return nil, &Error{
+			Code:     "signature_mismatch",
+			message:  "authforge: signed response is for a different device or license",
+			sentinel: ErrSignatureMismatch,
+		}
+	}
+
 	sessionToken := valueAsString(payload["sessionToken"])
 	if sessionToken == "" {
 		return nil, newError("missing_session_token", "authforge: missing session token")
@@ -976,7 +994,9 @@ func (c *Client) applySignedResponse(
 	c.sessionExpiresIn = expiresIn
 	c.lastNonce = expectedNonce
 	c.rawPayloadB64 = payloadB64
-	c.signature = strings.ToLower(strings.TrimSpace(signature))
+	// Base64 is case-sensitive: the grace period check re-verifies with this
+	// exact string.
+	c.signature = strings.TrimSpace(signature)
 	c.sessionData = cloneMap(payload)
 	if appVars != nil || isLogin {
 		c.appVariables = cloneMap(appVars)
@@ -1003,6 +1023,16 @@ func (c *Client) applySignedResponse(
 	}, nil
 }
 
+// sentNonce returns the nonce of the request that was actually answered.
+// postJSON puts a fresh nonce in body when it retries a rate-limited request,
+// and the response echoes that one, not the nonce the caller first generated.
+func sentNonce(body map[string]interface{}, first string) string {
+	if nonce, ok := body["nonce"].(string); ok && nonce != "" {
+		return nonce
+	}
+	return first
+}
+
 func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetworkFailure bool) (map[string]interface{}, error) {
 	rateRetryDelays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
 	mutableBody := cloneMap(body)
@@ -1026,11 +1056,10 @@ func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetw
 			return nil, fmt.Errorf("authforge: encode request failed: %w", err)
 		}
 
-		request, err := http.NewRequest(http.MethodPost, c.apiBaseURL+path, bytes.NewReader(requestBody))
+		request, err := c.newPostRequest(path, requestBody)
 		if err != nil {
-			return nil, fmt.Errorf("authforge: create request failed: %w", err)
+			return nil, err
 		}
-		request.Header.Set("Content-Type", "application/json")
 
 		var response *http.Response
 		networkRetried := false
@@ -1042,11 +1071,10 @@ func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetw
 			if !networkRetried {
 				networkRetried = true
 				c.sleep(2 * time.Second)
-				request, err = http.NewRequest(http.MethodPost, c.apiBaseURL+path, bytes.NewReader(requestBody))
+				request, err = c.newPostRequest(path, requestBody)
 				if err != nil {
-					return nil, fmt.Errorf("authforge: create request failed: %w", err)
+					return nil, err
 				}
-				request.Header.Set("Content-Type", "application/json")
 				continue
 			}
 			if invokeOnNetworkFailure && c.onFailure != nil {
@@ -1100,6 +1128,16 @@ func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetw
 		return nil, lastRateErr
 	}
 	return nil, mapServerError("rate_limited")
+}
+
+func (c *Client) newPostRequest(path string, requestBody []byte) (*http.Request, error) {
+	request, err := http.NewRequest(http.MethodPost, c.apiBaseURL+path, bytes.NewReader(requestBody))
+	if err != nil {
+		return nil, fmt.Errorf("authforge: create request failed: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(sdkHeaderName, sdkHeaderValue)
+	return request, nil
 }
 
 func transportErrorCode(err error) string {
@@ -1181,9 +1219,42 @@ func cloneMap(value map[string]interface{}) map[string]interface{} {
 	return cloned
 }
 
+// payloadMatchesRequest reports whether a signed validate payload names the
+// HWID and license key this client sent. The server echoes both unchanged.
+// A field that is absent or not a string is not checked: check-in payloads
+// and older servers carry neither.
+func payloadMatchesRequest(payload map[string]interface{}, hwid string, licenseKey string) bool {
+	if echoed, ok := payload["hwid"].(string); ok && echoed != asSentInJSON(hwid) {
+		return false
+	}
+	if echoed, ok := payload["licenseKey"].(string); ok && echoed != asSentInJSON(licenseKey) {
+		return false
+	}
+	return true
+}
+
+// asSentInJSON returns value as the server reads it from a request body.
+// encoding/json replaces invalid UTF-8 with U+FFFD, so the echo of such a
+// value differs from the local string.
+func asSentInJSON(value string) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return value
+	}
+	var decoded string
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return value
+	}
+	return decoded
+}
+
+// nonceOverrideForTest pins the nonce in this package's own tests. Only
+// _test.go files assign it, so no application build can fix the nonce.
+var nonceOverrideForTest func() string
+
 func generateNonce() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("AUTHFORGE_SDK_TEST_NONCE")); v != "" {
-		return v, nil
+	if nonceOverrideForTest != nil {
+		return nonceOverrideForTest(), nil
 	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
