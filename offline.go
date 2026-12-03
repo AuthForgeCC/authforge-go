@@ -456,7 +456,7 @@ const (
 	activationRequestTyp     = "authforge-activation-request"
 	beginActivationRequest   = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----"
 	endActivationRequest     = "-----END AUTHFORGE ACTIVATION REQUEST-----"
-	activationRequestSDKTag  = "go/2.0.1"
+	activationRequestSDKTag  = "go/3.0.0"
 	armorLineWidth           = 64
 	maxRequestHWID           = 256
 	maxRequestMachineName    = 128

@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 3.0.0
 
 ### Changed
 
+- **The module path is now `github.com/AuthForgeCC/authforge-go/v3`.** Go requires the major version in the module path. Update imports to `"github.com/AuthForgeCC/authforge-go/v3"` and run `go get github.com/AuthForgeCC/authforge-go/v3@v3.0.0`. 2.x stays available at the `/v2` path.
 - **Session renewal is on by default.** In the default (grace period) mode the SDK now keeps a session alive: when at most a fifth of it is left (or two `HeartbeatInterval`s, whichever is longer) it refreshes it with one `POST /auth/heartbeat`, priced as a check-in (10 = 1 credit), and when a session has lapsed (for example after the machine slept past its end) the next background check renews it with the new `POST /auth/renew`, which costs 1 credit like a `Login`. With online check-ins, a check-in answered `session_expired` renews the session, and so does a transient failure once its lifetime is over. Renewal never takes a free seat: a device whose seat was reset gets `hwid_mismatch` and loses its session. Set `Config.DisableAutoRenew: true` to keep 2.0.1's behaviour (no request after `Login` in the default mode). Renewal needs the backend that serves `POST /auth/renew`; an older server answers 404, which is transient.
 - **`New` refuses an `http://` `APIBaseURL`** unless its host is `127.0.0.1`, `::1` or `localhost`: over plain HTTP the app secret and license keys travel unencrypted. Use `https://`.
 - **A session's lifetime is measured with two clocks.** It lasts the lifetime the server signed (from its signed timestamp to `expiresIn`, or to `licenseExpiresAt` when that comes first), counted from its receipt on whichever of the wall clock and the monotonic clock moved further: setting the clock back no longer stretches a session, a sleep counts, and a local clock that is off by a constant amount no longer shortens or lengthens it. A response with no time left fails `Login` with `session_expired`.

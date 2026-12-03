@@ -1,3 +1,3 @@
-module github.com/AuthForgeCC/authforge-go/v2
+module github.com/AuthForgeCC/authforge-go/v3
 
 go 1.21

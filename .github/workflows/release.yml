@@ -37,4 +37,4 @@ jobs:
       - name: Warm the Go module proxy
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          curl "https://proxy.golang.org/github.com/!auth!forge!c!c/authforge-go/v2/@v/${TAG}.info"
+          curl "https://proxy.golang.org/github.com/!auth!forge!c!c/authforge-go/v3/@v/${TAG}.info"
