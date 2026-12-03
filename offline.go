@@ -328,7 +328,7 @@ func (c *Client) VerifyLicenseFile(pathOrText string) (*OfflineLicense, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.verifyLicenseFileText(text, time.Time{})
+	return c.verifyLicenseFileText(text, c.wallTime())
 }
 
 // LoginFromFile authorizes from a cloud-minted offline license file
@@ -349,7 +349,7 @@ func (c *Client) LoginFromFile(pathOrText string) (*OfflineLicense, error) {
 		c.notifyFailure("offline_login_failed: " + err.Error())
 		return nil, err
 	}
-	lic, err := c.verifyLicenseFileText(text, time.Time{})
+	lic, err := c.verifyLicenseFileText(text, c.wallTime())
 	if err != nil {
 		code := OfflineErrorCode(err)
 		if code == "" {
@@ -392,9 +392,11 @@ func (c *Client) applyOfflineLicense(lic *OfflineLicense) {
 	c.Logout()
 
 	var expiresIn int64
+	var expiry float64
 	if lic.ExpiresAt != nil {
 		if exp, err := time.Parse(time.RFC3339Nano, *lic.ExpiresAt); err == nil {
 			expiresIn = exp.Unix()
+			expiry = unixSeconds(exp)
 		}
 	}
 
@@ -407,6 +409,10 @@ func (c *Client) applyOfflineLicense(lic *OfflineLicense) {
 	c.sessionToken = ""
 	c.sessionKind = SessionKindOffline
 	c.sessionExpiresIn = expiresIn
+	// IsAuthenticated turns false once the wall clock reaches the file's
+	// expiresAt; nothing else happens (offline sessions have no background
+	// checks and no callback).
+	c.offlineExpiry = expiry
 	c.rawPayloadB64 = lic.PayloadBase64
 	c.signature = lic.SignatureBase64
 	c.sessionData = cloneMap(lic.Payload)

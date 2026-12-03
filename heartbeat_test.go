@@ -100,7 +100,7 @@ func newHeartbeatHarness(t *testing.T, baseURL string) *heartbeatHarness {
 	client.licenseKey = "license-key"
 	client.sessionToken = "session.validate.token"
 	client.sessionKind = SessionKindOnline
-	client.sessionExpiresIn = time.Now().Add(time.Hour).Unix()
+	seedSessionClockLocked(client, time.Hour)
 	client.rawPayloadB64 = validate.Payload
 	client.signature = validate.Signature
 	client.authenticated = true
@@ -110,6 +110,26 @@ func newHeartbeatHarness(t *testing.T, baseURL string) *heartbeatHarness {
 	h.client = client
 	h.ctx = ctx
 	return h
+}
+
+// seedSessionClockLocked gives the client's online session a signed
+// lifetime that starts now on its clocks, as a stored Login does. Callers
+// hold client.mu.
+func seedSessionClockLocked(client *Client, lifetime time.Duration) {
+	client.sessionLifetime = lifetime.Seconds()
+	client.receivedWall = client.wallClock()
+	client.receivedMono = client.monoClock()
+	client.sessionExpiresIn = int64(client.receivedWall + client.sessionLifetime)
+}
+
+// lapseSession makes the client's online session reach the end of its
+// lifetime, as if it had been received longer ago than it lasts.
+func lapseSession(client *Client) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.receivedWall = client.wallClock() - client.sessionLifetime - 1
+	client.receivedMono = client.monoClock() - client.sessionLifetime - 1
+	client.sessionExpiresIn = int64(client.wallClock()) - 1
 }
 
 func (h *heartbeatHarness) onlyFailure(t *testing.T) *Error {
@@ -192,7 +212,7 @@ func newLoopClient(t *testing.T, baseURL string, onFailure func(*Error)) *Client
 	client.mu.Lock()
 	client.sessionToken = "session.validate.token"
 	client.sessionKind = SessionKindOnline
-	client.sessionExpiresIn = time.Now().Add(time.Hour).Unix()
+	seedSessionClockLocked(client, time.Hour)
 	client.authenticated = true
 	client.mu.Unlock()
 	return client
@@ -237,6 +257,9 @@ func TestHeartbeatDefinitiveCodesInvalidateSession(t *testing.T) {
 			t.Run(tc.code+"/"+strconv.Itoa(status), func(t *testing.T) {
 				srv, calls := heartbeatServer(t, heartbeatReply{status, failedBody(tc.code)})
 				h := newHeartbeatHarness(t, srv.URL)
+				// With renewal on, session_expired renews instead of ending the
+				// session (see TestCheckInSessionExpiredRenews).
+				h.client.autoRenew = false
 
 				if h.client.heartbeatTick(h.ctx, true) {
 					t.Fatal("background checks should stop after a definitive failure")
@@ -428,12 +451,13 @@ func TestHeartbeatTimeoutIsTransient(t *testing.T) {
 	h.assertTransient(t, h.client.heartbeatTick(h.ctx, true), "timeout")
 }
 
+// Without renewal (2.0.1 behaviour), a transient failure once the session's
+// lifetime is over ends it as session_expired.
 func TestHeartbeatTransientFailureAfterTTLBecomesSessionExpired(t *testing.T) {
 	srv, _ := heartbeatServer(t, heartbeatReply{500, failedBody("system_error")})
 	h := newHeartbeatHarness(t, srv.URL)
-	h.client.mu.Lock()
-	h.client.sessionExpiresIn = time.Now().Add(-time.Second).Unix()
-	h.client.mu.Unlock()
+	h.client.autoRenew = false
+	lapseSession(h.client)
 
 	if h.client.heartbeatTick(h.ctx, true) {
 		t.Fatal("expected checks to stop")
@@ -472,11 +496,12 @@ func TestHeartbeatSuccessAfterTransientFailureRefreshesSession(t *testing.T) {
 	h.assertStillAuthenticated(t)
 }
 
+// Without renewal (2.0.1 behaviour), the default mode ends a session whose
+// lifetime is over as session_expired, with no network call.
 func TestGracePeriodExpiryInvalidatesSession(t *testing.T) {
 	h := newHeartbeatHarness(t, "http://127.0.0.1:9")
-	h.client.mu.Lock()
-	h.client.sessionExpiresIn = time.Now().Add(-time.Second).Unix()
-	h.client.mu.Unlock()
+	h.client.autoRenew = false
+	lapseSession(h.client)
 
 	if h.client.heartbeatTick(h.ctx, false) {
 		t.Fatal("expected checks to stop")
@@ -560,20 +585,21 @@ func TestHeartbeatWithoutCallbackTransientFailureWarnsAndContinues(t *testing.T)
 // the session and stops check-ins silently, as before.
 func TestHeartbeatWithoutCallbackDefinitiveFailureEndsSession(t *testing.T) {
 	cases := []struct {
-		name      string
-		reply     heartbeatReply
-		expiresIn time.Duration
+		name   string
+		reply  heartbeatReply
+		lapsed bool
 	}{
-		{"revoked", heartbeatReply{410, failedBody("revoked")}, time.Hour},
-		{"ttl_promoted_session_expired", heartbeatReply{503, failedBody("system_error")}, -time.Second},
+		{"revoked", heartbeatReply{410, failedBody("revoked")}, false},
+		{"ttl_promoted_session_expired", heartbeatReply{503, failedBody("system_error")}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := heartbeatServer(t, tc.reply)
 			h, stderr := newCallbacklessHarness(t, srv.URL)
-			h.client.mu.Lock()
-			h.client.sessionExpiresIn = time.Now().Add(tc.expiresIn).Unix()
-			h.client.mu.Unlock()
+			h.client.autoRenew = false
+			if tc.lapsed {
+				lapseSession(h.client)
+			}
 
 			if h.client.heartbeatTick(h.ctx, true) {
 				t.Fatal("expected checks to stop after a definitive failure")

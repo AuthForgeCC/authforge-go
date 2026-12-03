@@ -10,17 +10,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const defaultAPIBaseURL = "https://auth.authforge.cc"
+const (
+	defaultAPIBaseURL = "https://auth.authforge.cc"
+	renewPath         = "/auth/renew"
+
+	// The server's session TTL: 24h by default, requests clamped to [1h, 7d].
+	defaultSessionTTLSeconds = 86400
+	minSessionTTLSeconds     = 3600
+	maxSessionTTLSeconds     = 604800
+)
 
 // Every API request names the SDK and its version so the server can tell
 // client builds apart. The version is taken from activationRequestSDKTag,
@@ -231,16 +241,35 @@ type Config struct {
 	PublicKeys []string
 
 	// OnlineHeartbeat enables the optional online check-ins policy: the SDK
-	// periodically calls POST /auth/heartbeat so revocation and
-	// concurrent-use detection take effect quickly. When false (the
-	// default), the SDK relies on the grace period instead: after a
-	// successful activation the app keeps running on the signed session,
-	// re-verified locally, until the session TTL expires, with no further
-	// network calls.
+	// calls POST /auth/heartbeat every HeartbeatInterval, so a revocation, an
+	// expiry or a device reset (HWID reset) takes effect at the next check-in.
+	// Check-ins do not detect two copies running under one device ID. When
+	// false (the default), the SDK relies on the grace period instead: after
+	// a successful activation the app keeps running on the signed session,
+	// re-verified locally, and contacts AuthForge again only to keep that
+	// session alive (see DisableAutoRenew).
 	OnlineHeartbeat bool
 
+	// DisableAutoRenew turns session renewal off. By default the SDK keeps a
+	// session alive past its TTL: in the default mode it refreshes the
+	// session with one check-in (POST /auth/heartbeat, priced as a check-in)
+	// when about a fifth of it is left, and when a session has lapsed (the
+	// lifetime ran out, or a check-in was answered session_expired) it
+	// renews it with POST /auth/renew (1 credit, like a Login). Renewal
+	// never takes a free seat: a device whose seat was reset loses its
+	// session. With DisableAutoRenew the SDK behaves as 2.0.1 did: the
+	// default mode makes no request after Login and the session ends when
+	// its TTL runs out.
+	DisableAutoRenew bool
+
 	// Deprecated: HeartbeatMode is deprecated. Leave it empty for the default grace period behavior, or set OnlineHeartbeat to true for online check-ins ("server" maps to OnlineHeartbeat, "local" maps to the default).
-	HeartbeatMode     string
+	HeartbeatMode string
+	// HeartbeatInterval is how often the background check runs: default 15
+	// minutes, minimum 10 seconds. It is an online check-in with
+	// OnlineHeartbeat, otherwise a local re-check of the signed session that
+	// refreshes or renews it near its end. New prints a warning to stderr
+	// when it is at least half the session TTL, since a session could then
+	// lapse between two checks.
 	HeartbeatInterval time.Duration
 	APIBaseURL        string
 	OnFailure         func(error string)
@@ -255,11 +284,12 @@ type Config struct {
 	RequestTimeout     time.Duration
 	HWIDOverride       string
 
-	// SessionTTL sets the grace period duration: how long the app keeps
-	// running on the signed session without contacting AuthForge. It is
-	// the session token lifetime requested from the server on Login. Zero
-	// means "use the server default" (24h today). Server clamps to
-	// [1h, 7d]; out-of-range values are silently clamped.
+	// SessionTTL is the session lifetime requested from the server on Login
+	// and on renewal: how long the app runs on one signed session. Zero
+	// means "use the server default" (24h today). The server clamps it to
+	// [1h, 7d]; out-of-range values are silently clamped. With renewal on
+	// (the default) the SDK refreshes or renews a session near or at its
+	// end; with DisableAutoRenew the session ends when this runs out.
 	SessionTTL time.Duration
 }
 
@@ -290,8 +320,19 @@ type Client struct {
 	// sessionTTLSeconds is the SDK-requested session TTL sent to /auth/validate.
 	// Zero means "let the server pick its default".
 	sessionTTLSeconds int
+	// autoRenew keeps sessions alive past their TTL (Config.DisableAutoRenew).
+	autoRenew bool
+	// wallClock (Unix seconds) and monoClock (seconds on a clock that cannot
+	// be set back) measure how long a session has run. Only tests replace them.
+	wallClock func() float64
+	monoClock func() float64
+	// noBackgroundLoop keeps Login from starting the background goroutine;
+	// tests run heartbeatTick themselves.
+	noBackgroundLoop bool
 
 	hwid string
+	// hwidSource is HwidSourceMachineID, HwidSourceLegacy or HwidSourceOverride.
+	hwidSource string
 
 	mu           sync.Mutex
 	licenseKey   string
@@ -301,6 +342,15 @@ type Client struct {
 	sessionKind      SessionKind
 	publicKeys       [][]byte
 	sessionExpiresIn int64
+	// An online session lasts sessionLifetime seconds from its receipt, as
+	// signed by the server (see signedLifetime). receivedWall and
+	// receivedMono are the two clocks when it arrived.
+	sessionLifetime float64
+	receivedWall    float64
+	receivedMono    float64
+	// offlineExpiry is the offline file's expiresAt in Unix seconds; zero
+	// means a lifetime file.
+	offlineExpiry    float64
 	lastNonce        string
 	rawPayloadB64    string
 	signature        string
@@ -417,18 +467,68 @@ func New(cfg Config) (*Client, error) {
 		onFailure:          cfg.OnFailure,
 		onHeartbeatFailure: cfg.OnHeartbeatFailure,
 		sessionTTLSeconds:  sessionTTLSeconds,
+		autoRenew:          !cfg.DisableAutoRenew,
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
 		sleep:            time.Sleep,
-		stderr:           os.Stderr,
+		stderr:           defaultStderr,
+		wallClock:        systemWallClock,
+		monoClock:        systemMonotonicClock,
 		hwid:             resolvedHWID,
 		sessionData:      map[string]interface{}{},
 		appVariables:     map[string]interface{}{},
 		licenseVariables: map[string]interface{}{},
 	}
 
+	if ttl := expectedSessionTTLSeconds(sessionTTLSeconds); interval.Seconds() >= float64(ttl)/2 {
+		fmt.Fprintf(client.stderr,
+			"AuthForge: heartbeatInterval %ss is at least half the session TTL %ds; sessions may lapse between background checks\n",
+			strconv.FormatFloat(interval.Seconds(), 'f', -1, 64), ttl)
+	}
+
 	return client, nil
+}
+
+// defaultStderr receives the SDK's one-line warnings. Only tests replace it.
+var defaultStderr io.Writer = os.Stderr
+
+// expectedSessionTTLSeconds is the session TTL the server grants for a
+// requested one: the default when none is requested, otherwise clamped.
+func expectedSessionTTLSeconds(requested int) int {
+	switch {
+	case requested <= 0:
+		return defaultSessionTTLSeconds
+	case requested < minSessionTTLSeconds:
+		return minSessionTTLSeconds
+	case requested > maxSessionTTLSeconds:
+		return maxSessionTTLSeconds
+	default:
+		return requested
+	}
+}
+
+// monotonicOrigin anchors systemMonotonicClock; time.Since reads Go's
+// monotonic clock, which setting the system time does not move.
+var monotonicOrigin = time.Now()
+
+func systemWallClock() float64 {
+	return unixSeconds(time.Now())
+}
+
+func systemMonotonicClock() float64 {
+	return time.Since(monotonicOrigin).Seconds()
+}
+
+func unixSeconds(t time.Time) float64 {
+	return float64(t.Unix()) + float64(t.Nanosecond())/1e9
+}
+
+// wallTime is the client's wall clock as a time.Time.
+func (c *Client) wallTime() time.Time {
+	seconds := c.wallClock()
+	whole := math.Floor(seconds)
+	return time.Unix(int64(whole), int64((seconds-whole)*1e9))
 }
 
 func (c *Client) requireAppSecret() error {
@@ -568,6 +668,10 @@ func (c *Client) resetSessionLocked() context.CancelFunc {
 	c.sessionToken = ""
 	c.sessionKind = SessionKindNone
 	c.sessionExpiresIn = 0
+	c.sessionLifetime = 0
+	c.receivedWall = 0
+	c.receivedMono = 0
+	c.offlineExpiry = 0
 	c.lastNonce = ""
 	c.rawPayloadB64 = ""
 	c.signature = ""
@@ -580,8 +684,11 @@ func (c *Client) resetSessionLocked() context.CancelFunc {
 	return cancel
 }
 
-// IsAuthenticated is true for an online session (Login) or an offline one
-// (LoginFromFile).
+// IsAuthenticated is true for an online session (Login) whose signed
+// lifetime has not run out, or an offline one (LoginFromFile) whose file has
+// not expired. It is judged when called, not at the last background check,
+// and it never ends the session or calls a callback: a lapsed online session
+// may still be renewed by the next background check.
 func (c *Client) IsAuthenticated() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -590,14 +697,33 @@ func (c *Client) IsAuthenticated() bool {
 	}
 	switch c.sessionKind {
 	case SessionKindOnline:
-		return c.sessionToken != ""
+		return c.sessionToken != "" && c.sessionLeftLocked() > 0
 	case SessionKindOffline:
-		return true
+		return c.offlineExpiry == 0 || c.wallClock() < c.offlineExpiry
 	case SessionKindNone:
 		return false
 	default:
 		return false
 	}
+}
+
+// sessionLeftLocked is how many seconds the online session has left: its
+// signed lifetime minus the time since it arrived, counted on whichever
+// clock moved further. The monotonic clock cannot be set back, so turning
+// the wall clock back does not stretch a session; the wall clock keeps
+// counting while the machine sleeps, so a sleep still counts. A clock that
+// is wrong by a constant amount does not matter. Callers hold c.mu.
+func (c *Client) sessionLeftLocked() float64 {
+	elapsed := math.Max(c.monoClock()-c.receivedMono, c.wallClock()-c.receivedWall)
+	return c.sessionLifetime - elapsed
+}
+
+// sessionExpired reports whether the current online session's lifetime has
+// run out.
+func (c *Client) sessionExpired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionLeftLocked() <= 0
 }
 
 // GetSessionKind reports how the client authenticated: SessionKindOnline
@@ -668,7 +794,7 @@ func (c *Client) validateOnce(licenseKey string, persistSession bool, invokeOnNe
 		return nil, err
 	}
 
-	return c.applySignedResponse(response, sentNonce(body, nonce), licenseKey, persistSession, true, "validate", 0)
+	return c.applySignedResponse(response, sentNonce(body, nonce), licenseKey, persistSession, responseValidate, 0)
 }
 
 func (c *Client) startHeartbeat() {
@@ -685,6 +811,10 @@ func (c *Client) startHeartbeat() {
 	c.heartbeatCancel = cancel
 	onlineHeartbeat := c.onlineHeartbeat
 	interval := c.heartbeatInterval
+	if c.noBackgroundLoop {
+		c.mu.Unlock()
+		return
+	}
 	c.heartbeatWg.Add(1)
 	c.mu.Unlock()
 
@@ -708,25 +838,36 @@ func (c *Client) startHeartbeat() {
 }
 
 // heartbeatTick runs one background check and reports whether checks should
-// continue. Transient failures keep the session and check in again next
-// interval; with no callback set they print a one-line warning to stderr.
-// Definitive failures clear the session before the callback runs,
-// so neither the grace period nor IsAuthenticated keeps the app running on
-// it, and the callback may call Login again. Callbacks run with c.mu
-// released.
+// continue. With no online session (logged out, ended, or an offline file)
+// it does nothing. Otherwise it runs the default mode's check
+// (gracePeriodCheck) or an online check-in (onlineCheck), which renew the
+// session when it has lapsed and autoRenew is on.
+//
+// A reported transient failure keeps the session and the next interval
+// tries again; with no callback set it prints a one-line warning to stderr.
+// Definitive failures clear the session before the callback runs, so
+// neither the grace period nor IsAuthenticated keeps the app running on it,
+// and the callback may call Login again. Callbacks run with c.mu released.
+// A result that arrives after Logout or Login replaced the session is
+// dropped.
 func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 	c.mu.Lock()
 	generation := c.sessionGeneration
+	live := c.authenticated && c.sessionKind == SessionKindOnline && c.sessionToken != ""
 	c.mu.Unlock()
-
-	var err error
-	if onlineHeartbeat {
-		err = c.serverHeartbeat(generation)
-	} else {
-		err = c.gracePeriodCheck()
+	if !live {
+		return false
 	}
-	if err == nil {
-		return true
+
+	var failure *Error
+	var report bool
+	if onlineHeartbeat {
+		failure, report = c.onlineCheck(generation)
+	} else {
+		failure, report = c.gracePeriodCheck(generation)
+	}
+	if failure == nil {
+		return ctx.Err() == nil
 	}
 	if ctx.Err() != nil {
 		return false
@@ -738,7 +879,6 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 		c.mu.Unlock()
 		return ctx.Err() == nil
 	}
-	failure := c.heartbeatErrorLocked(err)
 	var cancel context.CancelFunc
 	if failure.IsFatal() {
 		cancel = c.resetSessionLocked()
@@ -746,6 +886,9 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if !report {
+		return ctx.Err() == nil
 	}
 
 	c.inHeartbeatCallback.Store(true)
@@ -760,35 +903,140 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 	return failure.IsTransient() && ctx.Err() == nil
 }
 
-// heartbeatErrorLocked normalizes a background check failure. Callers hold
-// c.mu.
-func (c *Client) heartbeatErrorLocked(err error) *Error {
-	var failure *Error
-	if !errors.As(err, &failure) {
-		switch {
-		case errors.Is(err, ErrSessionExpired):
-			failure = &Error{Code: "session_expired", message: err.Error(), sentinel: ErrSessionExpired}
-		case errors.Is(err, ErrSignatureMismatch):
-			failure = &Error{Code: "signature_mismatch", message: err.Error(), sentinel: ErrSignatureMismatch}
-		default:
-			failure = &Error{Code: "unknown_error", message: err.Error(), cause: err}
-		}
+// onlineCheck is one online check-in. With autoRenew, a check-in answered
+// session_expired (an expired token, or one signed with a session secret
+// that has since been rotated) renews the session, and so does a transient
+// failure once the session's lifetime has run out. Every failure it returns
+// is reported.
+func (c *Client) onlineCheck(generation uint64) (*Error, bool) {
+	failure := tickError(c.serverHeartbeat(generation))
+	if failure == nil {
+		return nil, false
 	}
-	// A transient failure can't extend the session past its signed TTL.
-	if failure.IsTransient() && c.sessionExpiresIn > 0 && time.Now().Unix() >= c.sessionExpiresIn {
-		return &Error{
-			Code:     "session_expired",
-			message:  ErrSessionExpired.Error(),
-			sentinel: ErrSessionExpired,
-			cause:    failure,
+	if c.autoRenew && (failure.Code == "session_expired" || (failure.IsTransient() && c.sessionExpired())) {
+		return c.renewSession(generation, true)
+	}
+	return c.expireIfLapsed(failure), true
+}
+
+// gracePeriodCheck is the default mode's check. It re-verifies the stored
+// signed session locally. Without autoRenew it then only ends the session
+// once its lifetime has run out (session_expired), with no network call.
+// With autoRenew it renews a lapsed session, and refreshes a live one with
+// one check-in once at most max(lifetime/5, 2*HeartbeatInterval) is left: a
+// check-in answered session_expired renews, another definitive answer ends
+// the session, and a transient failure is not reported (the default mode
+// never reported check-in failures) and the next tick tries again.
+func (c *Client) gracePeriodCheck(generation uint64) (*Error, bool) {
+	c.mu.Lock()
+	payload := c.rawPayloadB64
+	signature := c.signature
+	left := c.sessionLeftLocked()
+	lifetime := c.sessionLifetime
+	c.mu.Unlock()
+
+	if payload == "" || signature == "" {
+		return c.expireIfLapsed(newError("missing_session_state", "authforge: missing local verification state")), true
+	}
+	if !verifySignature(payload, signature, c.publicKeys) {
+		return &Error{Code: "signature_mismatch", message: ErrSignatureMismatch.Error(), sentinel: ErrSignatureMismatch}, true
+	}
+
+	if !c.autoRenew {
+		if left <= 0 {
+			return sessionExpiredError(nil), true
 		}
+		return nil, false
+	}
+	if left <= 0 {
+		return c.renewSession(generation, false)
+	}
+	if left > math.Max(lifetime/5, 2*c.heartbeatInterval.Seconds()) {
+		return nil, false
+	}
+
+	failure := tickError(c.serverHeartbeat(generation))
+	switch {
+	case failure == nil:
+		return nil, false
+	case failure.Code == "session_expired":
+		return c.renewSession(generation, false)
+	case failure.IsFatal():
+		return failure, true
+	default:
+		return nil, false
+	}
+}
+
+// renewSession renews a lapsed session with POST /auth/renew. Success
+// replaces the session and both variable maps and is not reported. A
+// definitive answer ends the session with that code. A transient failure
+// keeps the session while its lifetime lasts (reported only for online
+// check-ins, as any check-in failure is) and the next tick tries again; once
+// the lifetime has run out the session ends with session_expired.
+func (c *Client) renewSession(generation uint64, online bool) (*Error, bool) {
+	failure := tickError(c.renew(generation))
+	if failure == nil {
+		return nil, false
+	}
+	if failure.IsFatal() {
+		return failure, true
+	}
+	if !c.sessionExpired() {
+		return failure, online
+	}
+	return sessionExpiredError(failure), true
+}
+
+// expireIfLapsed turns a transient failure into session_expired once the
+// session's lifetime has run out: a transient failure cannot extend a
+// session past its signed lifetime.
+func (c *Client) expireIfLapsed(failure *Error) *Error {
+	if failure.IsTransient() && c.sessionExpired() {
+		return sessionExpiredError(failure)
 	}
 	return failure
 }
 
+// sessionExpiredError is the definitive session_expired failure, keeping the
+// transient failure that preceded it (if any) as its cause.
+func sessionExpiredError(cause *Error) *Error {
+	failure := &Error{Code: "session_expired", message: ErrSessionExpired.Error(), sentinel: ErrSessionExpired}
+	if cause != nil {
+		failure.cause = cause
+	}
+	return failure
+}
+
+// tickError normalizes the error of one background request. A result for a
+// session that was replaced while the request was in flight is dropped
+// (nil), as is success.
+func tickError(err error) *Error {
+	if err == nil || errors.Is(err, errSessionReplaced) {
+		return nil
+	}
+	var failure *Error
+	if errors.As(err, &failure) {
+		return failure
+	}
+	switch {
+	case errors.Is(err, ErrSessionExpired):
+		return &Error{Code: "session_expired", message: err.Error(), sentinel: ErrSessionExpired}
+	case errors.Is(err, ErrSignatureMismatch):
+		return &Error{Code: "signature_mismatch", message: err.Error(), sentinel: ErrSignatureMismatch}
+	default:
+		return &Error{Code: "unknown_error", message: err.Error(), cause: err}
+	}
+}
+
 func (c *Client) serverHeartbeat(generation uint64) error {
 	c.mu.Lock()
+	if c.sessionGeneration != generation {
+		c.mu.Unlock()
+		return errSessionReplaced
+	}
 	sessionToken := c.sessionToken
+	licenseKey := c.licenseKey
 	c.mu.Unlock()
 
 	if strings.TrimSpace(sessionToken) == "" {
@@ -816,7 +1064,50 @@ func (c *Client) serverHeartbeat(generation uint64) error {
 		return err
 	}
 
-	_, err = c.applySignedResponse(response, sentNonce(body, nonce), "", true, false, "heartbeat", generation)
+	_, err = c.applySignedResponse(response, sentNonce(body, nonce), licenseKey, true, responseCheckIn, generation)
+	return err
+}
+
+// renew asks POST /auth/renew for a new session for the license and device
+// of the current one. The request carries what Login sends (the app secret,
+// not the old session token, which may have expired or been signed with a
+// rotated secret), and the response is checked as a Login response is.
+func (c *Client) renew(generation uint64) error {
+	c.mu.Lock()
+	if c.sessionGeneration != generation {
+		// Logged out or replaced since the tick began: renew nothing.
+		c.mu.Unlock()
+		return errSessionReplaced
+	}
+	licenseKey := c.licenseKey
+	c.mu.Unlock()
+
+	nonce, err := generateNonce()
+	if err != nil {
+		return err
+	}
+	body := map[string]interface{}{
+		"appId":      c.appID,
+		"appSecret":  c.appSecret,
+		"licenseKey": licenseKey,
+		"hwid":       c.hwid,
+		"nonce":      nonce,
+	}
+	if c.sessionTTLSeconds > 0 {
+		body["ttlSeconds"] = c.sessionTTLSeconds
+	}
+
+	response, err := c.postJSON(renewPath, body, false)
+	if err != nil {
+		return err
+	}
+	// A background request: only {"status":"failed","error":"<code>"} is a
+	// verdict, as for check-ins. A server without the route answers 404 with
+	// another body, which is transient.
+	if err := checkHeartbeatVerdict(response); err != nil {
+		return err
+	}
+	_, err = c.applySignedResponse(response, sentNonce(body, nonce), licenseKey, true, responseRenewal, generation)
 	return err
 }
 
@@ -852,43 +1143,35 @@ func rawJSONField(response map[string]interface{}, key string) string {
 	return string(encoded)
 }
 
-// gracePeriodCheck enforces the grace period: it re-verifies the signed
-// session obtained at activation and fails with ErrSessionExpired once the
-// session TTL has elapsed. It makes no network calls.
-func (c *Client) gracePeriodCheck() error {
-	c.mu.Lock()
-	payload := c.rawPayloadB64
-	signature := c.signature
-	expiresIn := c.sessionExpiresIn
-	c.mu.Unlock()
+// responseKind says which request a signed response answers.
+type responseKind int
 
-	if payload == "" || signature == "" {
-		return newError("missing_session_state", "authforge: missing local verification state")
-	}
+const (
+	// responseValidate answers /auth/validate (Login, ValidateLicense).
+	responseValidate responseKind = iota
+	// responseCheckIn answers /auth/heartbeat.
+	responseCheckIn
+	// responseRenewal answers /auth/renew.
+	responseRenewal
+)
 
-	if !verifySignature(payload, signature, c.publicKeys) {
-		return ErrSignatureMismatch
-	}
-
-	if time.Now().Unix() < expiresIn {
-		return nil
-	}
-	return ErrSessionExpired
-}
-
-// applySignedResponse verifies a signed response and, when persistSession is
-// set, stores it. A login starts a new session generation; a check-in stores
-// its result only while the session is still the one at generation.
+// applySignedResponse verifies a signed response (status, nonce, signature,
+// the signed hwid and licenseKey, a positive lifetime) and, when
+// persistSession is set, stores it. A login starts a new session
+// generation; a check-in or renewal stores its result only while the
+// session is still the one at generation. A login or renewal replaces both
+// variable maps (absent means none); a check-in keeps them unless the
+// response carries them.
 func (c *Client) applySignedResponse(
 	response map[string]interface{},
 	expectedNonce string,
 	licenseKey string,
 	persistSession bool,
-	isLogin bool,
-	signingContext string,
+	kind responseKind,
 	generation uint64,
 ) (*LoginResult, error) {
-	_ = signingContext
+	receivedWall := c.wallClock()
+	receivedMono := c.monoClock()
 	status := response["status"]
 	if !isSuccessStatus(status) {
 		serverError := extractServerError(response)
@@ -924,7 +1207,7 @@ func (c *Client) applySignedResponse(
 
 	// A validly signed response for another machine or license must not be
 	// accepted, or one license could be relayed to any number of devices.
-	if isLogin && !payloadMatchesRequest(payload, c.hwid, licenseKey) {
+	if kind != responseCheckIn && !payloadMatchesRequest(payload, c.hwid, licenseKey) {
 		return nil, &Error{
 			Code:     "signature_mismatch",
 			message:  "authforge: signed response is for a different device or license",
@@ -944,6 +1227,15 @@ func (c *Client) applySignedResponse(
 			return nil, newError("missing_expires_in", "authforge: missing expiresIn")
 		}
 		expiresIn = value
+	}
+
+	lifetime := signedLifetime(payload, expiresIn, receivedWall)
+	if lifetime <= 0 {
+		return nil, &Error{
+			Code:     "session_expired",
+			message:  ErrSessionExpired.Error() + ": the signed session has no time left",
+			sentinel: ErrSessionExpired,
+		}
 	}
 
 	appVars := extractVariables(payload["appVariables"])
@@ -980,7 +1272,7 @@ func (c *Client) applySignedResponse(
 	}
 
 	c.mu.Lock()
-	if isLogin {
+	if kind == responseValidate {
 		c.sessionGeneration++
 	} else if c.sessionGeneration != generation {
 		c.mu.Unlock()
@@ -992,16 +1284,22 @@ func (c *Client) applySignedResponse(
 	c.sessionToken = sessionToken
 	c.sessionKind = SessionKindOnline
 	c.sessionExpiresIn = expiresIn
+	c.sessionLifetime = lifetime
+	c.receivedWall = receivedWall
+	c.receivedMono = receivedMono
+	c.offlineExpiry = 0
+	c.offlineLicense = nil
 	c.lastNonce = expectedNonce
 	c.rawPayloadB64 = payloadB64
 	// Base64 is case-sensitive: the grace period check re-verifies with this
 	// exact string.
 	c.signature = strings.TrimSpace(signature)
 	c.sessionData = cloneMap(payload)
-	if appVars != nil || isLogin {
+	replaceVariables := kind != responseCheckIn
+	if appVars != nil || replaceVariables {
 		c.appVariables = cloneMap(appVars)
 	}
-	if licenseVars != nil || isLogin {
+	if licenseVars != nil || replaceVariables {
 		c.licenseVariables = cloneMap(licenseVars)
 	}
 	c.authenticated = true
@@ -1021,6 +1319,52 @@ func (c *Client) applySignedResponse(
 		LicenseVariables: licenseVarsCopy,
 		RequestID:        requestID,
 	}, nil
+}
+
+// signedLifetime is how long a signed session lasts, from the server's own
+// clock: from its signed timestamp to its end, which is expiresIn or the
+// license's expiry (licenseExpiresAt) when that comes first. A response
+// without a usable timestamp is measured from the local wall clock
+// (wallNow).
+func signedLifetime(payload map[string]interface{}, expiresIn int64, wallNow float64) float64 {
+	end := float64(expiresIn)
+	if raw, ok := payload["licenseExpiresAt"].(string); ok {
+		if licenseEnd, ok := parseISOSeconds(raw); ok && licenseEnd < end {
+			end = licenseEnd
+		}
+	}
+	issued, ok := timestampSeconds(payload["timestamp"])
+	if !ok {
+		issued = wallNow
+	}
+	return end - issued
+}
+
+// timestampSeconds reads a signed timestamp: an ISO 8601 time, or a number
+// of Unix seconds.
+func timestampSeconds(value interface{}) (float64, bool) {
+	switch typed := value.(type) {
+	case string:
+		return parseISOSeconds(typed)
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return 0, false
+		}
+		return typed, true
+	case json.Number:
+		parsed, err := typed.Float64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func parseISOSeconds(text string) (float64, bool) {
+	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(text))
+	if err != nil {
+		return 0, false
+	}
+	return unixSeconds(parsed), true
 }
 
 // sentNonce returns the nonce of the request that was actually answered.
