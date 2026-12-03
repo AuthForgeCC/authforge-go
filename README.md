@@ -1,14 +1,14 @@
 # AuthForge Go SDK
 
-Official Go SDK for [AuthForge](https://authforge.cc). Activate a license online with an Ed25519-verified response, then run through the grace period by default (no further network calls), or opt in to online check-ins for fast revocation.
+Official Go SDK for [AuthForge](https://authforge.cc). Activate a license online with an Ed25519-verified response, then keep running on the signed session by default (renewed automatically near its end), or opt in to online check-ins so a revocation takes effect within one interval.
 
 **Zero external dependencies.** Uses only the Go standard library.
 
 ## How licensing works
 
 1. **Activate (validate) online.** `Login` calls `POST /auth/validate`. The server checks revocation, expiry, HWID slots, and credits, and returns an Ed25519-signed session with a TTL.
-2. **Grace period (the default).** After activation, the app keeps running on the signed session without contacting AuthForge. The SDK periodically re-verifies the signed session locally and fails with `ErrSessionExpired` when the TTL expires. The grace period equals the session TTL: default 24h, and the server clamps requested values to `[1h, 7d]` (set it with `SessionTTL`).
-3. **Online check-ins (optional).** Set `OnlineHeartbeat: true` to call `POST /auth/heartbeat` periodically. This gives you fast revocation and concurrent-use detection: a revoked license fails on the very next check-in instead of at the end of the grace period.
+2. **Grace period (the default).** After activation, the app keeps running on the signed session. The SDK re-verifies it locally every `HeartbeatInterval` and keeps it alive (see [Session renewal](#session-renewal)): when about a fifth of the session is left it refreshes it with one check-in, and when it has lapsed it renews it with `POST /auth/renew`. With `DisableAutoRenew: true` the SDK makes no request after `Login` and the session ends with `ErrSessionExpired` when its TTL runs out. The session TTL is 24h by default; the server clamps requested values to `[1h, 7d]` (set it with `SessionTTL`).
+3. **Online check-ins (optional).** Set `OnlineHeartbeat: true` to call `POST /auth/heartbeat` every interval. A revocation, an expiry or a device reset (HWID reset) then takes effect at the next check-in instead of at the end of the session. Check-ins do not detect two copies of the app running under one device ID.
 
 Separately, for machines that can **never** reach the internet, an operator can mint a signed **offline license file (`.authforge`)** in the AuthForge dashboard or Developer API. The SDK verifies it locally with your app public key: see [Offline license files](#offline-license-files-authforge).
 
@@ -19,20 +19,21 @@ For apps sold as a one-time purchase, **self-serve offline activation** lets the
 Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offline.go`, and `offline_activate.go` today:
 
 - **License activation** via `POST /auth/validate`, returning a signed `LoginResult`.
-- **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
+- **Ed25519 signature verification** on every `/auth/validate`, `/auth/heartbeat` and `/auth/renew` response; tampered or unsigned responses are rejected.
 - **Key rotation**: configure `PublicKey` (single key or comma-separated string) and/or `PublicKeys` (rotation set). The SDK trusts a signature that matches **any** configured key, so you can roll the server-side signing key without breaking deployed clients.
-- **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
-- **Response binding**: a `/auth/validate` response is accepted only when the HWID and license key in its signed payload are exactly the ones this client sent (including `HWIDOverride`). A correctly signed response issued for another device or license is rejected with `signature_mismatch`.
-- **HWID v2**: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id` or `/var/lib/dbus/machine-id`, Windows `MachineGuid` from the 64-bit registry view), falling back to the legacy fingerprint (hostname + OS + arch + MAC) only when no OS id is readable. Every AuthForge SDK derives the same HWID for the same app and machine; conformance is pinned by `hwid_vectors.json`. In containers without a unique `/etc/machine-id`, use `HWIDOverride`.
+- **Nonce anti-replay**: a fresh 128-bit nonce is sent on every HTTP attempt, retries included, and the echoed nonce in the signed payload must be the one of the attempt it answers.
+- **Response binding**: a signed response (`/auth/validate`, `/auth/heartbeat`, `/auth/renew`) is accepted only when the HWID and license key in its payload, when present, are exactly the ones of this client's request or session (including `HWIDOverride`). A correctly signed response issued for another device or license is rejected with `signature_mismatch`.
+- **HTTPS only**: `New` refuses an `http://` `APIBaseURL` unless its host is `127.0.0.1`, `::1` or `localhost` (local testing).
+- **HWID v2**: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id` or `/var/lib/dbus/machine-id`, Windows `MachineGuid` from the 64-bit registry view), falling back to the legacy fingerprint (hostname + OS + arch + MAC) only when no OS id is readable, with one warning on stderr naming why. `HwidSource()` reports which (`machine-id`, `legacy` or `override`). Every AuthForge SDK derives the same HWID for the same app and machine; conformance is pinned by `hwid_vectors.json`. See [HWID source and cloned machines](#hwid-source-and-cloned-machines).
 - **`HWIDOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `HwidCount` / `MaxHwidSlots` are surfaced on `LoginResult`. A shared (unlimited-seat) key skips per-device binding.
-- **Grace period by default, online check-ins opt-in** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
+- **Grace period by default, online check-ins opt-in, session renewal on by default** (see [Grace period and online check-ins](#grace-period-and-online-check-ins) and [Session renewal](#session-renewal)).
 - **Offline license files (`.authforge`)**: `LoginFromFile` / `VerifyLicenseFile` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `ActivateOffline(licenseKey, path)` exchanges a key for a lifetime, HWID-bound `.authforge` file in one online call, verifies it locally, writes it atomically and starts an offline session.
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration** control via `SessionTTL`, with server-side clamping to `[1h, 7d]`.
 - **App variables / license variables** for feature flags and tiered licensing.
-- **Automatic retries** for rate-limited and transient network failures, with a fresh nonce per retry.
+- **Automatic retries**: a rate limit after 2s and 5s, and a request that got no HTTP response at all once after 2s, each attempt with a fresh nonce.
 - **SDK identification**: every API request carries the header `X-AuthForge-SDK: authforge-go/<version>`.
 - **Returns errors instead of exiting**: unlike the Python/Node/C#/C++ SDKs, the Go SDK never calls `os.Exit`; `Login`/`ValidateLicense` return errors and background failures are reported through `OnFailure` / `OnHeartbeatFailure`, classified as transient or fatal.
 
@@ -69,7 +70,7 @@ You can vendor `authforge.go`, `hwid.go`, `crypto.go`, and related files into yo
 
 ## Quick start
 
-The quick start below assumes `go get` (or a `replace` pointing at a local clone) is configured as in **Installation**. It activates online once, then runs through the grace period (no further network calls):
+The quick start below assumes `go get` (or a `replace` pointing at a local clone) is configured as in **Installation**. It activates online once, then keeps running on the signed session, which the SDK refreshes or renews near its end:
 
 ```go
 package main
@@ -125,15 +126,16 @@ To enable online check-ins instead, add `OnlineHeartbeat: true` (and optionally 
 | `AppSecret` | `string` | required for online APIs (including `ActivateOffline`); empty for `LoginFromFile` only | App secret from dashboard. Do not ship it in air-gapped binaries. |
 | `PublicKey` | `string` | required* | App Ed25519 public key (base64) from dashboard. Accepts a comma-separated trust list. *Required unless `PublicKeys` is set. |
 | `PublicKeys` | `[]string` | optional | Rotation set of trusted Ed25519 public keys. When non-empty, takes precedence over `PublicKey`; the SDK trusts a signature matching **any** entry (see [Key rotation](#key-rotation)). |
-| `OnlineHeartbeat` | `bool` | `false` | Enables online check-ins: periodic `POST /auth/heartbeat` for fast revocation and concurrent-use detection. When `false`, the SDK relies on the grace period. |
+| `OnlineHeartbeat` | `bool` | `false` | Enables online check-ins: `POST /auth/heartbeat` every `HeartbeatInterval`, so a revocation, an expiry or a device reset takes effect at the next check-in (they do not detect two copies on one device ID). When `false`, the SDK relies on the grace period. |
+| `DisableAutoRenew` | `bool` | `false` (renewal on) | Turns [session renewal](#session-renewal) off: the default mode then makes no request after `Login` and the session ends when its TTL runs out, as in 2.0.1, and a check-in answered `session_expired` ends the session. |
 | `HeartbeatMode` | `string` | `""` | Deprecated, see [Migrating from HeartbeatMode](#migrating-from-heartbeatmode). Empty means the default grace period behavior; `"server"` maps to `OnlineHeartbeat: true`; `"local"` maps to the default. |
-| `HeartbeatInterval` | `time.Duration` | `15 * time.Minute` | Interval between background checks (online check-ins or local grace period re-verification). Minimum supported interval is `10 * time.Second`; pick based on how fast you want revocations to propagate. |
-| `APIBaseURL` | `string` | `https://auth.authforge.cc` | API base URL override |
+| `HeartbeatInterval` | `time.Duration` | `15 * time.Minute` | Interval between background checks (online check-ins or local grace period re-verification). Minimum supported interval is `10 * time.Second`; pick based on how fast you want revocations to propagate. `New` prints a warning to stderr when it is at least half the session TTL, since a session could then lapse between two checks. |
+| `APIBaseURL` | `string` | `https://auth.authforge.cc` | API base URL override. `New` refuses an `http://` URL unless its host is `127.0.0.1`, `::1` or `localhost`. |
 | `OnFailure` | `func(error string)` | `nil` | Called when a background check fails (with the error message), unless `OnHeartbeatFailure` is set |
 | `OnHeartbeatFailure` | `func(err *authforge.Error)` | `nil` | Receives background check failures instead of `OnFailure`, with `err.Code` and `err.IsTransient()` / `err.IsFatal()`. See [Background check failures](#background-check-failures) |
 | `RequestTimeout` | `time.Duration` | `15 * time.Second` | HTTP timeout per request |
-| `SessionTTL` | `time.Duration` | `0` (server default: 24h) | The grace period duration: requested session token lifetime. Server clamps to `[1h, 7d]`; out-of-range values are silently clamped. Online check-ins refresh the session while preserving the requested TTL. |
-| `HWIDOverride` | `string` | `""` | Optional custom hardware/subject identifier. When non-empty, the SDK sends this value instead of the generated HWID. |
+| `SessionTTL` | `time.Duration` | `0` (server default: 24h) | Session lifetime requested on `Login` and on renewal. Server clamps to `[1h, 7d]`; out-of-range values are silently clamped. Check-ins refresh the session while preserving the requested TTL. |
+| `HWIDOverride` | `string` | `""` | Optional custom hardware/subject identifier. When non-empty, the SDK sends this value instead of the generated HWID, and `HwidSource()` reports `override`. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -162,11 +164,25 @@ client, err := authforge.New(authforge.Config{
 
 A comma-separated `PublicKey` (`"NEW,PREVIOUS"`) works too, for env-var convenience.
 
+### HWID source and cloned machines
+
+`client.HwidSource()` says where `client.HWID()` came from: `"machine-id"` (the OS machine id, the normal case), `"legacy"` (no OS machine id was readable, so the pre-2.0 fingerprint is used; `New` printed `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID` to stderr) or `"override"` (`HWIDOverride`). The constants `authforge.HwidSourceMachineID`, `HwidSourceLegacy` and `HwidSourceOverride` hold these strings. On Windows the SDK reads `MachineGuid` through the registry API (64-bit view, also from 32-bit builds); on macOS it asks `ioreg` once more, waiting up to 5 seconds, before falling back.
+
+Machines cloned from one disk image (VM templates, golden images, containers built with a baked-in `/etc/machine-id`) share its machine id, and therefore one HWID: AuthForge sees them as one device. Give each clone its own machine id (on Linux clear `/etc/machine-id` and run `systemd-machine-id-setup` on first boot; on Windows generalize the image with Sysprep, which resets `MachineGuid`), or pass a per-instance `HWIDOverride`.
+
 ## Grace period and online check-ins
 
-**Grace period (the default).** After one successful online activation, the app keeps running on the signed session without contacting AuthForge. The SDK re-verifies the cached signed payload locally on every `HeartbeatInterval` tick and fails with `ErrSessionExpired` once the session TTL elapses. The grace period equals the session TTL: default 24h, server-clamped to `[1h, 7d]` (set with `SessionTTL`). This is session continuation, not persistent offline licensing: a mid-session revocation only takes effect at the next online activation.
+**Grace period (the default).** After one successful online activation, the app keeps running on the signed session. The SDK re-verifies the stored signed payload locally on every `HeartbeatInterval` tick. With renewal on (the default), once at most a fifth of the session is left (or two intervals, whichever is longer) it refreshes the session with one `POST /auth/heartbeat`, and when the session has lapsed (for example the machine slept past its end) it renews it with `POST /auth/renew`; see [Session renewal](#session-renewal). A refresh that fails for a transient reason is not reported and the next tick tries again; a definitive answer ends the session. With `DisableAutoRenew: true` the SDK makes no request after `Login` and fails with `ErrSessionExpired` once the session's lifetime is over. The session TTL is 24h by default, server-clamped to `[1h, 7d]` (set with `SessionTTL`). This is session continuation, not persistent offline licensing: a mid-session revocation takes effect at the next refresh or renewal (without renewal, at the next online activation).
 
-**Online check-ins (`OnlineHeartbeat: true`).** The SDK sends `POST /auth/heartbeat` on every interval. Revocation and concurrent-use detection take effect on the very next check-in, and each successful check-in refreshes the session. A definitive rejection (`revoked`, `hwid_mismatch`, `blocked`, ...) clears the stored session immediately; every other failure (network, `rate_limited`, `system_error`, `no_credits`, unknown codes, ...) is transient and keeps it until the session TTL runs out. See [Background check failures](#background-check-failures).
+**Online check-ins (`OnlineHeartbeat: true`).** The SDK sends `POST /auth/heartbeat` on every interval. A revocation, an expiry or a device reset (HWID reset) takes effect at the very next check-in, and each successful check-in refreshes the session. Check-ins do not detect two copies of the app running under one device ID. A definitive rejection (`revoked`, `hwid_mismatch`, `blocked`, ...) clears the stored session immediately; every other failure (network, `rate_limited`, `system_error`, `no_credits`, unknown codes, ...) is transient and keeps it until its lifetime runs out. With renewal on, a check-in answered `session_expired` renews the session, and so does a transient failure once the lifetime is over. See [Background check failures](#background-check-failures).
+
+### Session renewal
+
+Renewal is on by default (`DisableAutoRenew` turns it off). `POST /auth/renew` sends what `Login` sends (app id and secret, license key, HWID, a fresh nonce, `ttlSeconds` when `SessionTTL` is set; not the old session token, which may have expired) and its response is checked as a `Login` response is. Success replaces the session token, its lifetime and both variable maps (a renewal without variables leaves none) and calls no callback. Renewal never takes a free seat: a device whose seat was reset or given to another device gets `hwid_mismatch` and loses its session. A definitive answer (`revoked`, `expired`, `hwid_mismatch`, ...) ends the session and is reported. A transient one keeps the session while its lifetime lasts (reported for online check-ins, silent in the default mode, and the next tick tries again) and ends it with `session_expired` after. A server without the route answers 404, which is transient.
+
+**Price.** A renewal costs 1 credit, like a `Login`. The default mode's refresh is a check-in, priced as one (10 check-ins = 1 credit). On the default 24h TTL and interval, an app that runs for days makes about one refresh check-in per day, and renews only when a session lapsed (for example after a sleep past its end) or the server answered the refresh with `session_expired`.
+
+**Clocks.** A session lasts the lifetime the server signed (from its signed `timestamp` to `expiresIn`, or to `licenseExpiresAt` when the license ends first), counted from when the response arrived on whichever of two clocks moved further: the wall clock, which keeps counting while the machine sleeps, and the monotonic clock, which setting the system clock back cannot move. Setting the clock back does not stretch a session, a sleep counts, and a local clock that is wrong by a constant amount changes nothing. A response with no time left fails `Login` with `session_expired`. `IsAuthenticated()` is judged when called: it turns `false` once the lifetime is over (or an offline file's `expiresAt` has passed) without ending the session or calling a callback; the next background check renews a lapsed session or reports `session_expired`.
 
 ## Offline license files (`.authforge`)
 
@@ -177,8 +193,8 @@ For machines that never connect to the internet, the operator mints a **signed o
 | Needs network | Once, at `Login` | Never on the end machine |
 | What is verified | Signed *session* from `/auth/validate` | Signed *document* minted in the cloud |
 | Lifetime | Session TTL: 1h to 7d | Operator-chosen expiry or lifetime (perpetual licenses only) |
-| Revocation | Picked up at the next online validate / check-in | **Not** reachable: the file stays valid until its own expiry |
-| Cost | 1 credit per `Login` | 1 credit per mint; verifying is free |
+| Revocation | Picked up at the next check-in, refresh or renewal | **Not** reachable: the file stays valid until its own expiry |
+| Cost | 1 credit per `Login` or renewal; a refresh is a check-in (1/10 credit) | 1 credit per mint; verifying is free |
 
 ```go
 client, err := authforge.New(authforge.Config{
@@ -303,7 +319,8 @@ authforge.Config{ /* ... */ }
 ## Billing
 
 - **1 `Login` or `ValidateLicense` call = 1 credit** (one `/auth/validate` debit each).
-- **10 online check-ins on the same license = 1 credit** (debited every 10th successful check-in). The grace period costs nothing after activation.
+- **10 online check-ins on the same license = 1 credit** (debited every 10th successful check-in). The default mode's refresh near the end of a session is a check-in.
+- **1 renewal (`POST /auth/renew`) = 1 credit**, only when a session lapsed or the server answered a check-in with `session_expired`. With `DisableAutoRenew`, the default mode costs nothing after activation.
 - **1 new offline activation (`ActivateOffline`) = 2 credits**, charged to the app owner once per machine. Re-activating the same machine is free, and so are `LoginFromFile` / `VerifyLicenseFile`.
 
 This means a session-style app running for 6 hours at a 15-minute check-in interval burns ~1 validation + ~24 check-ins = ~3.4 credits/day. `/auth/heartbeat` is limited to 6 requests/minute per license key, so keep intervals at 10 seconds or higher and choose cadence based on revocation speed needs (they always land on the **next** check-in).
@@ -314,16 +331,17 @@ This means a session-style app running for 6 hours at a 15-minute check-in inter
 |---|---|---|
 | `Login(licenseKey string)` | `(*LoginResult, error)` | Activates the key online and stores the signed session (`sessionToken`, `expiresIn`, `appVariables`, `licenseVariables`) |
 | `ValidateLicense(licenseKey string)` | `(*LoginResult, error)` | Same `/auth/validate` + signatures as `Login`; does not persist session or start background checks; does not invoke `OnFailure` for validate or network errors |
-| `SelfBan(...)` | `(map[string]interface{}, error)` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only) |
+| `SelfBan(...)` | `(map[string]interface{}, error)` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only). Pass `false` for `blacklistIP` unless you mean to block everyone behind that IP |
 | `LoginFromFile(pathOrText string)` | `(*OfflineLicense, error)` | Authorizes from an offline `.authforge` file with no network; never starts background checks; errors are `ErrOffline*` sentinels and are echoed to `OnFailure` as `offline_login_failed: <code>` |
 | `VerifyLicenseFile(pathOrText string)` | `(*OfflineLicense, error)` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
 | `ActivateOffline(licenseKey, path string)` | `error` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file, verified locally, written atomically to `path` (skipped when `""`), then an offline session as with `LoginFromFile`. Requires `AppSecret` |
 | `OfflineLicense()` | `*OfflineLicense` | The offline file in use (`JTI`, `ExpiresAt`, `HwidPolicy`, …) or `nil` |
 | `GetSessionKind()` | `SessionKind` | `SessionKindOnline`, `SessionKindOffline`, or `SessionKindNone` when logged out |
 | `HWID()` | `string` | The HWID this client sends (or `HWIDOverride`); customers share it to receive a bound file |
+| `HwidSource()` | `string` | Where the HWID came from: `"machine-id"`, `"legacy"` or `"override"` (see [HWID source and cloned machines](#hwid-source-and-cloned-machines)) |
 | `CreateActivationRequest(opts ActivationRequestOptions)` | `string` | Unsigned `.authforge-request` for this machine. No network, no secret. Hostname omitted unless `IncludeMachineName` |
 | `Logout()` | `void` | Stops background checks and clears all session/auth state |
-| `IsAuthenticated()` | `bool` | True when an active authenticated session exists |
+| `IsAuthenticated()` | `bool` | True while an online session's signed lifetime lasts, or an offline file has not expired. Judged when called; never ends the session or calls a callback |
 | `GetSessionData()` / `SessionData()` | `map[string]interface{}` | Full decoded payload map |
 | `GetAppVariables()` / `AppVariables()` | `map[string]interface{}` | App-scoped variables map |
 | `GetLicenseVariables()` / `LicenseVariables()` | `map[string]interface{}` | License-scoped variables map |
@@ -379,8 +397,8 @@ Server and transport failures are `*authforge.Error` values: `authforge.ErrorCod
 
 Internal request retries are automatic:
 - `rate_limited`, or HTTP 429 without an error code: retry after 2s, then 5s (max 3 attempts total). `no_credits`, `app_burn_cap_reached` and `demo_quota_exceeded` share HTTP 429 but are not retried; a background check reports them as transient and tries again at the next interval.
-- network failure: retry once after 2s
-- retry attempts always use a fresh nonce
+- no HTTP response at all (connection refused or reset, closed before answering, timeout): sent once more after 2s. Any HTTP response is the answer and is not sent again, apart from the rate limit above.
+- every attempt carries a fresh nonce, and the response is checked against the nonce of the attempt it answers
 
 ### Background check failures
 
@@ -393,12 +411,12 @@ A failed check-in counts as an AuthForge verdict only when the body is a JSON ob
 
 | Kind | Codes | What the SDK does |
 |---|---|---|
-| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound to the license, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (including the end of the grace period), `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` | Clears the stored session (as `Logout()` does) and stops background checks **before** the callback runs, so the grace period cannot keep the app running on it and `IsAuthenticated()` is `false`. The callback may call `Login` again. |
-| Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `server_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `invalid_json_response`, `unexpected_response`, and codes this SDK version doesn't know yet | Keeps the session and checks in again on the next `HeartbeatInterval`. Once the signed session's TTL has passed, the next transient failure is reported as a fatal `session_expired` instead. |
+| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound to the license, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (the session's lifetime is over and it could not be renewed; with renewal on, a check-in answered `session_expired` renews instead), `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` (including a response signed for another device or license) | Clears the stored session (as `Logout()` does) and stops background checks **before** the callback runs, so the grace period cannot keep the app running on it and `IsAuthenticated()` is `false`. The callback may call `Login` again. |
+| Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `server_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `invalid_json_response`, `unexpected_response`, and codes this SDK version doesn't know yet | Keeps the session and checks in again on the next `HeartbeatInterval`. Once the session's lifetime is over, a transient failure renews the session (with renewal on); when that fails too, or with renewal off, it is reported as a fatal `session_expired` instead. |
 
 The error reaches `OnHeartbeatFailure` when it is set, otherwise `OnFailure` as `err.Error()` (the same message as earlier releases, for example `authforge: license revoked: revoked`). A heartbeat network failure is reported once, not as a separate `network_error` string first. Without a callback, a transient failure prints `AuthForge: background check failed (<code>); retrying next interval` to stderr and checks in again next interval; a fatal one clears the session and stops background checks without output (the SDK never exits the process, so check `IsAuthenticated()` or set a callback).
 
-Callbacks run on the background check goroutine with no SDK lock held, so calling `Logout()`, `IsAuthenticated()` or any other client method from them is safe; `Logout()` there stops further checks. A check-in still in flight when `Logout()` or `Login` runs never writes its result back to the client.
+Callbacks run on the background check goroutine with no SDK lock held, so calling `Logout()`, `IsAuthenticated()` or any other client method from them is safe; `Logout()` there stops further checks. A check-in or renewal still in flight when `Logout()` or `Login` runs never writes its result back to the client.
 
 To tolerate short outages but shut down on a definitive answer, have the callback signal your main goroutine and let it save and exit:
 
@@ -414,8 +432,9 @@ client, err := authforge.New(authforge.Config{
 	OnHeartbeatFailure: func(err *authforge.Error) {
 		if err.IsTransient() {
 			// Connectivity problem or AuthForge overloaded: keep running. The SDK
-			// retries every HeartbeatInterval and reports session_expired (fatal)
-			// once the SessionTTL grace period is used up.
+			// retries every HeartbeatInterval; once the session's lifetime is over
+			// it tries to renew it, and reports session_expired (fatal) only when
+			// that fails too.
 			log.Printf("AuthForge check-in failed (%s), retrying", err.Code)
 			return
 		}
@@ -445,15 +464,16 @@ You can also pass a `context.Context` built with `context.WithCancelCause` and c
 Use `SelfBan(...)` when anti-tamper checks trigger:
 
 ```go
-// Post-session (authenticated): defaults are typically all true in caller logic.
-_, err = client.SelfBan("", "", true, true, true)
+// Post-session (authenticated): revoke the license and block this device.
+_, err = client.SelfBan("", "", true, true, false)
 
-// Pre-session: pass license key, SDK automatically forces revokeLicense=false.
-_, err = client.SelfBan("AF-XXXX-XXXX-XXXX", "", true, true, true)
+// Pre-session: pass the license key; the SDK always sends revokeLicense=false here.
+_, err = client.SelfBan("AF-XXXX-XXXX-XXXX", "", false, true, false)
 
-// Explicit flags:
-_, err = client.SelfBan("", "", false, true, true)
+// Arguments: licenseKey, sessionToken, revokeLicense, blacklistHwid, blacklistIP.
 ```
+
+Pass `false` for `blacklistIP` unless you mean it: an IP address is often shared (an office, a school, a mobile carrier's NAT), and blocking it locks out everyone behind it. The SDK always sends the value you pass; the server's own default when the field is missing (`true`) only matters for raw HTTP callers.
 
 `SelfBan(...)` selects mode automatically:
 - Uses post-session mode when a session token is available (`sessionToken` argument or current SDK session).

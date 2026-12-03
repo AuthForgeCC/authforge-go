@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Session renewal is on by default.** In the default (grace period) mode the SDK now keeps a session alive: when at most a fifth of it is left (or two `HeartbeatInterval`s, whichever is longer) it refreshes it with one `POST /auth/heartbeat`, priced as a check-in (10 = 1 credit), and when a session has lapsed (for example after the machine slept past its end) the next background check renews it with the new `POST /auth/renew`, which costs 1 credit like a `Login`. With online check-ins, a check-in answered `session_expired` renews the session, and so does a transient failure once its lifetime is over. Renewal never takes a free seat: a device whose seat was reset gets `hwid_mismatch` and loses its session. Set `Config.DisableAutoRenew: true` to keep 2.0.1's behaviour (no request after `Login` in the default mode). Renewal needs the backend that serves `POST /auth/renew`; an older server answers 404, which is transient.
+- **`New` refuses an `http://` `APIBaseURL`** unless its host is `127.0.0.1`, `::1` or `localhost`: over plain HTTP the app secret and license keys travel unencrypted. Use `https://`.
+- **A session's lifetime is measured with two clocks.** It lasts the lifetime the server signed (from its signed timestamp to `expiresIn`, or to `licenseExpiresAt` when that comes first), counted from its receipt on whichever of the wall clock and the monotonic clock moved further: setting the clock back no longer stretches a session, a sleep counts, and a local clock that is off by a constant amount no longer shortens or lengthens it. A response with no time left fails `Login` with `session_expired`.
+- **`IsAuthenticated()` is false once the session's lifetime is over** (or an offline file's `expiresAt` has passed), judged when called instead of at the last background check. It still never ends the session or calls a callback.
+- **Every HTTP attempt carries a fresh nonce**, including the resend after a request got no response, and only a request that got no HTTP response at all (refused, reset, closed before answering, timed out) is sent again; any HTTP response is the answer, except a rate limit.
+- **A check-in response signed for another device or license ends the session** with `signature_mismatch`, as a `Login` response already did.
+- **Windows reads `MachineGuid` through the registry API** (64-bit view, also from 32-bit builds) instead of starting `reg.exe`. The HWID is unchanged.
+- **macOS asks `ioreg` once more, waiting up to 5 seconds,** before falling back to the legacy fingerprint, so a busy machine is less likely to get a different HWID.
+
+### Added
+
+- **`Config.DisableAutoRenew`** (see above).
+- **`Client.HwidSource()`** returns where the HWID came from: `"machine-id"`, `"legacy"` or `"override"` (constants `HwidSourceMachineID`, `HwidSourceLegacy`, `HwidSourceOverride`). Falling back to the legacy fingerprint now prints one line to stderr: `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID`.
+- **A warning when `HeartbeatInterval` is at least half the session TTL**, printed by `New`: `AuthForge: heartbeatInterval <n>s is at least half the session TTL <ttl>s; sessions may lapse between background checks`.
+- The shared session scenarios (`session_scenario_vectors.json`) run in the test suite against a local fake server.
+
+### Documentation
+
+- Check-ins pick up a revocation, an expiry or a device reset at the next check-in; they do not detect two copies of the app running under one device ID (earlier docs said "concurrent-use detection").
+- `SelfBan`: pass `false` for `blacklistIP` unless you mean to block everyone behind that IP address. The signature is unchanged (see `NEXT_MAJOR.md`).
+- Machines cloned from one image share one machine id and so one HWID: give each clone its own machine id or a per-instance `HWIDOverride`.
+
 ## 2.0.1
 
 ### Fixes
