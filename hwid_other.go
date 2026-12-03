@@ -2,6 +2,8 @@
 
 package authforge
 
-import "os/exec"
+import "errors"
 
-func hideCommandWindow(cmd *exec.Cmd) {}
+func readWindowsMachineGUID() (string, error) {
+	return "", errors.New("not Windows")
+}

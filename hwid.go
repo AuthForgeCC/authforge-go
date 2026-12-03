@@ -4,39 +4,61 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"time"
 )
 
+// Where a client's HWID came from, as Client.HwidSource reports it.
+const (
+	// HwidSourceMachineID: derived from the OS machine id (HWID v2).
+	HwidSourceMachineID = "machine-id"
+	// HwidSourceLegacy: no OS machine id was readable, so the HWID is
+	// derived from the pre-2.0 fingerprint (hostname, OS, CPU architecture
+	// and the first MAC address). New printed a warning saying why.
+	HwidSourceLegacy = "legacy"
+	// HwidSourceOverride: Config.HWIDOverride.
+	HwidSourceOverride = "override"
+)
+
 // HWID v2: sha256("authforge-hwid-v2|" + appID + "|" + machineID), where machineID is
 // the OS machine id (macOS IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid).
 // Every AuthForge SDK derives the same value; conformance is pinned by hwid_vectors.json.
 const (
-	hwidV2Prefix              = "authforge-hwid-v2|"
-	machineIDCommandTimeout   = 2 * time.Second
-	legacyMachineIDPrefix     = "legacy:"
-	linuxMachineIDPath        = "/etc/machine-id"
-	linuxDbusMachineIDPath    = "/var/lib/dbus/machine-id"
-	macOSIoregPath            = "/usr/sbin/ioreg"
-	windowsCryptographyRegKey = `HKLM\SOFTWARE\Microsoft\Cryptography`
+	hwidV2Prefix            = "authforge-hwid-v2|"
+	machineIDCommandTimeout = 2 * time.Second
+	// A busy Mac can be slow to answer ioreg: the second try waits longer.
+	macOSIoregRetryTimeout = 5 * time.Second
+	legacyMachineIDPrefix  = "legacy:"
+	linuxMachineIDPath     = "/etc/machine-id"
+	linuxDbusMachineIDPath = "/var/lib/dbus/machine-id"
+	macOSIoregPath         = "/usr/sbin/ioreg"
+	// Read from the 64-bit registry view, also by 32-bit builds.
+	windowsCryptographyRegKey = `SOFTWARE\Microsoft\Cryptography`
 )
 
 var ioregPlatformUUIDPattern = regexp.MustCompile(`"IOPlatformUUID"\s*=\s*"([^"]+)"`)
 
-// generateHWID returns the HWID v2 for appID: derived from the OS machine id, or
-// from the legacy fingerprint when no valid OS machine id can be read. Never panics.
-func generateHWID(appID string) string {
-	machineID := readOSMachineID()
-	if machineID == "" {
-		machineID = legacyMachineIDPrefix + legacyFingerprint()
+// machineIDReader reads the OS machine id; only tests replace it.
+var machineIDReader = readOSMachineID
+
+// resolveHWID returns the HWID v2 for appID and its source: derived from the
+// OS machine id, or from the legacy fingerprint when no valid OS machine id
+// can be read, in which case it writes one warning line to stderr naming
+// the reason. Never panics.
+func resolveHWID(appID string, stderr io.Writer) (hwid string, source string) {
+	machineID, reason := machineIDReader()
+	if machineID != "" {
+		return hwidFromMachineID(appID, machineID), HwidSourceMachineID
 	}
-	return hwidFromMachineID(appID, machineID)
+	fmt.Fprintf(stderr, "AuthForge: could not read the OS machine id (%s); using the legacy fingerprint as the HWID\n", reason)
+	return hwidFromMachineID(appID, legacyMachineIDPrefix+legacyFingerprint()), HwidSourceLegacy
 }
 
 // hwidFromMachineID hashes an already-normalized machine id (or a "legacy:" id).
@@ -81,7 +103,8 @@ func parseIoregPlatformUUID(output string) (string, bool) {
 }
 
 // parseRegQueryMachineGUID extracts MachineGuid from
-// `reg.exe query ... /v MachineGuid` output.
+// `reg.exe query ... /v MachineGuid` output. The SDK reads the registry
+// directly now; the parser stays pinned by the shared hwid_vectors.json.
 func parseRegQueryMachineGUID(output string) (string, bool) {
 	for _, line := range strings.Split(output, "\n") {
 		tokens := strings.FieldsFunc(line, func(r rune) bool {
@@ -94,57 +117,86 @@ func parseRegQueryMachineGUID(output string) (string, bool) {
 	return "", false
 }
 
-func runMachineIDCommand(name string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), machineIDCommandTimeout)
+// machineIDCommand runs a command that prints the machine id; only tests
+// replace it.
+var machineIDCommand = runMachineIDCommand
+
+func runMachineIDCommand(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	hideCommandWindow(cmd)
-	output, err := cmd.Output()
+	output, err := exec.CommandContext(ctx, name, args...).Output()
 	if err != nil {
-		return ""
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("no answer within %s", timeout)
+		}
+		return "", err
 	}
-	return string(output)
+	return string(output), nil
 }
 
-// readOSMachineID returns the normalized OS machine id, or "" when none is readable.
-func readOSMachineID() (machineID string) {
+// readOSMachineID returns the normalized OS machine id, or "" and the reason
+// none is readable.
+func readOSMachineID() (string, string) {
+	return readOSMachineIDFor(runtime.GOOS)
+}
+
+func readOSMachineIDFor(goos string) (machineID string, reason string) {
 	defer func() {
-		if recover() != nil {
-			machineID = ""
+		if recovered := recover(); recovered != nil {
+			machineID, reason = "", fmt.Sprintf("panic: %v", recovered)
 		}
 	}()
 
-	switch runtime.GOOS {
+	switch goos {
 	case "darwin":
-		if raw, ok := parseIoregPlatformUUID(runMachineIDCommand(macOSIoregPath, "-rd1", "-c", "IOPlatformExpertDevice")); ok {
-			if id, ok := normalizeMachineID(raw); ok {
-				return id
-			}
+		machineID, reason = readIoregPlatformUUID(machineIDCommandTimeout)
+		if machineID == "" {
+			machineID, reason = readIoregPlatformUUID(macOSIoregRetryTimeout)
 		}
+		return machineID, reason
 	case "linux":
+		var problems []string
 		for _, path := range []string{linuxMachineIDPath, linuxDbusMachineIDPath} {
 			data, err := os.ReadFile(path)
 			if err != nil {
+				problems = append(problems, err.Error())
 				continue
 			}
 			if id, ok := normalizeMachineID(string(data)); ok {
-				return id
+				return id, ""
 			}
+			problems = append(problems, path+" is not a valid machine id")
 		}
+		return "", strings.Join(problems, "; ")
 	case "windows":
-		systemRoot := os.Getenv("SystemRoot")
-		if systemRoot == "" {
-			systemRoot = `C:\Windows`
+		raw, err := readWindowsMachineGUID()
+		if err != nil {
+			return "", "MachineGuid: " + err.Error()
 		}
-		regExe := filepath.Join(systemRoot, "System32", "reg.exe")
-		output := runMachineIDCommand(regExe, "query", windowsCryptographyRegKey, "/v", "MachineGuid", "/reg:64")
-		if raw, ok := parseRegQueryMachineGUID(output); ok {
-			if id, ok := normalizeMachineID(raw); ok {
-				return id
-			}
+		if id, ok := normalizeMachineID(raw); ok {
+			return id, ""
 		}
+		return "", "MachineGuid is not a valid machine id"
+	default:
+		return "", "no machine id source on " + goos
 	}
-	return ""
+}
+
+// readIoregPlatformUUID asks ioreg for IOPlatformUUID, waiting at most timeout.
+func readIoregPlatformUUID(timeout time.Duration) (string, string) {
+	output, err := machineIDCommand(timeout, macOSIoregPath, "-rd1", "-c", "IOPlatformExpertDevice")
+	if err != nil {
+		return "", "ioreg: " + err.Error()
+	}
+	raw, ok := parseIoregPlatformUUID(output)
+	if !ok {
+		return "", "ioreg printed no IOPlatformUUID"
+	}
+	id, ok := normalizeMachineID(raw)
+	if !ok {
+		return "", "IOPlatformUUID is not a valid machine id"
+	}
+	return id, ""
 }
 
 // legacyFingerprint is the pre-2.0 HWID, kept unchanged only as the fallback when

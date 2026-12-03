@@ -453,8 +453,9 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	resolvedHWID := strings.TrimSpace(cfg.HWIDOverride)
+	hwidSource := HwidSourceOverride
 	if resolvedHWID == "" {
-		resolvedHWID = generateHWID(strings.TrimSpace(cfg.AppID))
+		resolvedHWID, hwidSource = resolveHWID(strings.TrimSpace(cfg.AppID), defaultStderr)
 	}
 
 	client := &Client{
@@ -476,6 +477,7 @@ func New(cfg Config) (*Client, error) {
 		wallClock:        systemWallClock,
 		monoClock:        systemMonotonicClock,
 		hwid:             resolvedHWID,
+		hwidSource:       hwidSource,
 		sessionData:      map[string]interface{}{},
 		appVariables:     map[string]interface{}{},
 		licenseVariables: map[string]interface{}{},
@@ -529,6 +531,14 @@ func (c *Client) wallTime() time.Time {
 	seconds := c.wallClock()
 	whole := math.Floor(seconds)
 	return time.Unix(int64(whole), int64((seconds-whole)*1e9))
+}
+
+// HwidSource reports where HWID came from: HwidSourceMachineID
+// ("machine-id", the OS machine id), HwidSourceLegacy ("legacy", the pre-2.0
+// fingerprint, used when no machine id was readable; New printed a warning
+// saying why) or HwidSourceOverride ("override", Config.HWIDOverride).
+func (c *Client) HwidSource() string {
+	return c.hwidSource
 }
 
 func (c *Client) requireAppSecret() error {
