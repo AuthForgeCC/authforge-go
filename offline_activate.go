@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 const offlineActivatePath = "/auth/offline/activate"
@@ -105,7 +104,7 @@ func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, e
 
 	// Never reuse the verifier's code as the error code: the server's own
 	// hwid_mismatch means "no free seat", which is a different failure.
-	lic, err := c.verifyLicenseFileText(file, time.Time{})
+	lic, err := c.verifyLicenseFileText(file, c.wallTime())
 	if err != nil {
 		reason := OfflineErrorCode(err)
 		if reason == "" {

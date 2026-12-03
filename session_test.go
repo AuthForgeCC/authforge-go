@@ -387,16 +387,22 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// The network retry builds a second request; it has to be identified too.
+// The network retry builds a second request; it has to be identified too,
+// and it carries a fresh nonce.
 func TestNetworkRetryCarriesSDKHeader(t *testing.T) {
 	client, err := New(Config{AppID: "app", AppSecret: "secret", PublicKey: loadVectors(t).PublicKey})
 	if err != nil {
 		t.Fatal(err)
 	}
 	client.sleep = func(time.Duration) {}
-	var seen []string
+	var seen, nonces []string
 	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		seen = append(seen, r.Header.Get("X-AuthForge-SDK"))
+		var body map[string]interface{}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		nonce, _ := body["nonce"].(string)
+		nonces = append(nonces, nonce)
 		return nil, errors.New("connection refused")
 	})
 
@@ -405,6 +411,9 @@ func TestNetworkRetryCarriesSDKHeader(t *testing.T) {
 	}
 	if !reflect.DeepEqual(seen, []string{sdkHeaderValue, sdkHeaderValue}) {
 		t.Fatalf("X-AuthForge-SDK on the attempts = %q, want %q twice", seen, sdkHeaderValue)
+	}
+	if len(nonces) != 2 || nonces[0] == "" || nonces[0] == nonces[1] {
+		t.Fatalf("nonces on the attempts = %q, want two different ones", nonces)
 	}
 }
 

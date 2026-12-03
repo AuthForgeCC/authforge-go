@@ -1368,7 +1368,7 @@ func parseISOSeconds(text string) (float64, bool) {
 }
 
 // sentNonce returns the nonce of the request that was actually answered.
-// postJSON puts a fresh nonce in body when it retries a rate-limited request,
+// postJSON puts a fresh nonce in body for every HTTP attempt after the first,
 // and the response echoes that one, not the nonce the caller first generated.
 func sentNonce(body map[string]interface{}, first string) string {
 	if nonce, ok := body["nonce"].(string); ok && nonce != "" {
@@ -1377,48 +1377,34 @@ func sentNonce(body map[string]interface{}, first string) string {
 	return first
 }
 
+// postJSON sends body to path and returns the parsed JSON answer. Every HTTP
+// attempt carries a fresh nonce (see newAttempt). A request that got no HTTP
+// response at all (refused, reset, closed before answering, timed out) is
+// sent once more after 2s; any HTTP response is the answer, except a rate
+// limit (rate_limited, or a 429 without a code), retried after 2s and 5s.
 func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetworkFailure bool) (map[string]interface{}, error) {
 	rateRetryDelays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
-	mutableBody := cloneMap(body)
 	var lastRateErr error
+	attempts := 0
 
 	for attempt := 0; attempt < len(rateRetryDelays); attempt++ {
 		if rateRetryDelays[attempt] > 0 {
 			c.sleep(rateRetryDelays[attempt])
-			if _, ok := mutableBody["nonce"]; ok {
-				nonce, nonceErr := generateNonce()
-				if nonceErr != nil {
-					return nil, nonceErr
-				}
-				mutableBody["nonce"] = nonce
-				body["nonce"] = nonce
-			}
-		}
-
-		requestBody, err := json.Marshal(mutableBody)
-		if err != nil {
-			return nil, fmt.Errorf("authforge: encode request failed: %w", err)
-		}
-
-		request, err := c.newPostRequest(path, requestBody)
-		if err != nil {
-			return nil, err
 		}
 
 		var response *http.Response
-		networkRetried := false
-		for {
+		for networkRetried := false; ; networkRetried = true {
+			request, err := c.newAttempt(path, body, attempts)
+			if err != nil {
+				return nil, err
+			}
+			attempts++
 			response, err = c.httpClient.Do(request)
 			if err == nil {
 				break
 			}
 			if !networkRetried {
-				networkRetried = true
 				c.sleep(2 * time.Second)
-				request, err = c.newPostRequest(path, requestBody)
-				if err != nil {
-					return nil, err
-				}
 				continue
 			}
 			if invokeOnNetworkFailure && c.onFailure != nil {
@@ -1472,6 +1458,25 @@ func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetw
 		return nil, lastRateErr
 	}
 	return nil, mapServerError("rate_limited")
+}
+
+// newAttempt builds the request for one HTTP attempt. Every attempt after
+// the first gets a fresh nonce, written into body so the response is checked
+// against the nonce of the attempt that produced it (sentNonce): a request
+// that may have reached the server is never sent again as it was.
+func (c *Client) newAttempt(path string, body map[string]interface{}, previousAttempts int) (*http.Request, error) {
+	if _, hasNonce := body["nonce"]; hasNonce && previousAttempts > 0 {
+		nonce, err := generateNonce()
+		if err != nil {
+			return nil, err
+		}
+		body["nonce"] = nonce
+	}
+	requestBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("authforge: encode request failed: %w", err)
+	}
+	return c.newPostRequest(path, requestBody)
 }
 
 func (c *Client) newPostRequest(path string, requestBody []byte) (*http.Request, error) {
