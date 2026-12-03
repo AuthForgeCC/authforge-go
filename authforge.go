@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -271,8 +272,10 @@ type Config struct {
 	// when it is at least half the session TTL, since a session could then
 	// lapse between two checks.
 	HeartbeatInterval time.Duration
-	APIBaseURL        string
-	OnFailure         func(error string)
+	// APIBaseURL overrides https://auth.authforge.cc. New refuses an
+	// http:// URL unless its host is 127.0.0.1, ::1 or localhost.
+	APIBaseURL string
+	OnFailure  func(error string)
 	// OnHeartbeatFailure, when set, receives background check failures
 	// instead of OnFailure, as an *Error carrying the code and its
 	// transient/fatal classification. Fatal failures have already cleared
@@ -438,6 +441,9 @@ func New(cfg Config) (*Client, error) {
 	if baseURL == "" {
 		baseURL = defaultAPIBaseURL
 	}
+	if err := checkAPIBaseURL(baseURL); err != nil {
+		return nil, err
+	}
 
 	timeout := cfg.RequestTimeout
 	if timeout <= 0 {
@@ -490,6 +496,27 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	return client, nil
+}
+
+// checkAPIBaseURL refuses an http:// base URL, which would send the app
+// secret and license keys unencrypted, unless it points at this machine
+// (127.0.0.1, ::1 or localhost) for local testing.
+func checkAPIBaseURL(baseURL string) error {
+	parsed, err := url.Parse(baseURL)
+	switch {
+	case err != nil:
+		if !strings.HasPrefix(strings.ToLower(baseURL), "http:") {
+			return nil
+		}
+	case parsed.Scheme != "http":
+		return nil
+	default:
+		switch strings.ToLower(parsed.Hostname()) {
+		case "127.0.0.1", "::1", "localhost":
+			return nil
+		}
+	}
+	return fmt.Errorf("authforge: APIBaseURL %q uses http://; use https:// (http:// is allowed only for 127.0.0.1, ::1 and localhost)", baseURL)
 }
 
 // defaultStderr receives the SDK's one-line warnings. Only tests replace it.
@@ -574,6 +601,14 @@ func (c *Client) ValidateLicense(licenseKey string) (*LoginResult, error) {
 	return c.validateOnce(trimmedLicense, false, false)
 }
 
+// SelfBan reports this device to AuthForge (POST /auth/selfban) when the app
+// detects tampering: with a session it sends the session token, otherwise
+// the license key and app secret. blacklistHwid blocks this device,
+// blacklistIP blocks the caller's IP address, and revokeLicense revokes the
+// license (with a session only; without one the SDK sends false). Pass
+// false for blacklistIP unless you mean it: an IP is often shared (an
+// office, a school, a mobile carrier), and blocking it locks out everyone
+// behind it.
 func (c *Client) SelfBan(
 	licenseKey string,
 	sessionToken string,
@@ -1217,7 +1252,8 @@ func (c *Client) applySignedResponse(
 
 	// A validly signed response for another machine or license must not be
 	// accepted, or one license could be relayed to any number of devices.
-	if kind != responseCheckIn && !payloadMatchesRequest(payload, c.hwid, licenseKey) {
+	// Check-ins compare with the session's license key.
+	if !payloadMatchesRequest(payload, c.hwid, licenseKey) {
 		return nil, &Error{
 			Code:     "signature_mismatch",
 			message:  "authforge: signed response is for a different device or license",
@@ -1578,10 +1614,10 @@ func cloneMap(value map[string]interface{}) map[string]interface{} {
 	return cloned
 }
 
-// payloadMatchesRequest reports whether a signed validate payload names the
-// HWID and license key this client sent. The server echoes both unchanged.
-// A field that is absent or not a string is not checked: check-in payloads
-// and older servers carry neither.
+// payloadMatchesRequest reports whether a signed payload names the HWID and
+// license key of this client's request (for a check-in, of its session). The
+// server echoes both unchanged. A field that is absent or not a string is
+// not checked: older servers and check-in payloads may carry neither.
 func payloadMatchesRequest(payload map[string]interface{}, hwid string, licenseKey string) bool {
 	if echoed, ok := payload["hwid"].(string); ok && echoed != asSentInJSON(hwid) {
 		return false
