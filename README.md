@@ -473,7 +473,7 @@ _, err = client.SelfBan("AF-XXXX-XXXX-XXXX", "", false, true, false)
 // Arguments: licenseKey, sessionToken, revokeLicense, blacklistHwid, blacklistIP.
 ```
 
-Pass `false` for `blacklistIP` unless you mean it: an IP address is often shared (an office, a school, a mobile carrier's NAT), and blocking it locks out everyone behind it. The SDK always sends the value you pass; the server's own default when the field is missing (`true`) only matters for raw HTTP callers.
+Pass `false` for `blacklistIP` unless you mean it: an IP address is often shared (an office, a school, a mobile carrier's NAT), and blocking it locks out everyone behind it. The SDK always sends the value you pass; the server, too, blocks the IP only when a request asks for it.
 
 `SelfBan(...)` selects mode automatically:
 - Uses post-session mode when a session token is available (`sessionToken` argument or current SDK session).
