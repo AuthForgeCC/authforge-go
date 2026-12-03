@@ -160,7 +160,7 @@ Errors are `*authforge.Error` values: `authforge.ErrorCode(err)` gives the code 
 
 Notes:
 - `Login` / `ValidateLicense` also fail with the SDK-local `signature_mismatch` (`ErrSignatureMismatch`, fatal) when the response signature is invalid, or when the signed payload names a different HWID or license key than the client sent.
-- `replay_detected` is validate-only. `rate_limited` can be returned by `/auth/validate` and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
+- `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - `/auth/heartbeat` returns `hwid_mismatch` when the HWID is no longer bound to the license (for example after an HWID reset) and `blocked` when the HWID/IP is blacklisted or not whitelisted.
 - When a session's lifetime is over and it cannot be renewed (or `DisableAutoRenew` is set), the background check reports `session_expired` (`ErrSessionExpired`).
 - `offline_activation_*` are returned only by `ActivateOffline` (sentinels `ErrOfflineActivationDisabled`, `ErrOfflineActivationRequiresPerpetual`, `ErrOfflineActivationRequiresSeats`, `ErrOfflineActivationLimitReached`). On that endpoint `hwid_mismatch` means "no free seat for this machine". The SDK-local `offline_file_rejected` (`ErrOfflineFileRejected`) means the returned file failed local verification; the verifier's reason is in the message and `authforge.OfflineErrorCode(err)`. All five are fatal. A local write failure is `file_write_failed` (transient).
