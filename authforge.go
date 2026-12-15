@@ -1,3 +1,7 @@
+// Package authforge is the official Go SDK for AuthForge (https://authforge.cc):
+// software licensing with license keys, HWID locking and Ed25519-verified
+// responses. Activate a license online with Login, then keep running on the
+// signed session, or opt in to online check-ins.
 package authforge
 
 import (
