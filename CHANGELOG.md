@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1
+
+### Package
+
+- The package has a doc comment, so pkg.go.dev and `go doc` show a synopsis: the official Go SDK for AuthForge software licensing with license keys, HWID locking and Ed25519-verified responses.
+- No code changes: the SDK behaves exactly as 3.0.0 and only reports version 3.0.1 (`authforge-go/3.0.1` in the `X-AuthForge-SDK` header).
+
 ## 3.0.0
 
 ### Changed
