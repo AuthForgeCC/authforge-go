@@ -93,6 +93,43 @@ func TestHWIDVectors(t *testing.T) {
 	t.Run("regQuery", func(t *testing.T) { checkParserVectors(t, vectors.RegQuery, parseRegQueryMachineGUID) })
 }
 
+// Reinstall safety (P1-23): a reinstalled app constructs a fresh client,
+// possibly started from another working directory. It must send the same HWID,
+// or the reinstall takes a second seat. No test in this package runs in
+// parallel, so changing the working directory for one client is safe.
+func TestHWIDReinstallGivesTheSameHWID(t *testing.T) {
+	const appID = "reinstall-app"
+	newClient := func() *Client {
+		client, err := New(Config{AppID: appID, AppSecret: "secret", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return client
+	}
+	first, second := newClient(), newClient()
+	if first.HWID() != second.HWID() || first.HwidSource() != second.HwidSource() {
+		t.Fatalf("two fresh clients differ: %s (%s) vs %s (%s)", first.HWID(), first.HwidSource(), second.HWID(), second.HwidSource())
+	}
+
+	original, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	elsewhere := t.TempDir()
+	if err := os.Chdir(elsewhere); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	defer func() {
+		if err := os.Chdir(original); err != nil {
+			t.Fatalf("restoring the working directory: %v", err)
+		}
+	}()
+	third := newClient()
+	if third.HWID() != first.HWID() || third.HwidSource() != first.HwidSource() {
+		t.Fatalf("another working directory changed the HWID: %s (%s) vs %s (%s)", third.HWID(), third.HwidSource(), first.HWID(), first.HwidSource())
+	}
+}
+
 func TestHWIDLiveMacOS(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("live HWID check only runs on macOS")
