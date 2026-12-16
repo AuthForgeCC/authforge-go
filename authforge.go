@@ -301,10 +301,14 @@ type Config struct {
 }
 
 type LoginResult struct {
-	SessionToken     string                 `json:"sessionToken"`
-	ExpiresIn        int64                  `json:"expiresIn"`
-	SessionExpiresAt string                 `json:"sessionExpiresAt,omitempty"`
-	LicenseExpiresAt *string                `json:"licenseExpiresAt,omitempty"`
+	SessionToken     string  `json:"sessionToken"`
+	ExpiresIn        int64   `json:"expiresIn"`
+	SessionExpiresAt string  `json:"sessionExpiresAt,omitempty"`
+	LicenseExpiresAt *string `json:"licenseExpiresAt,omitempty"`
+	// UpdatesUntil is the end of the license's update window (ISO 8601), or
+	// empty when the license has none. Compare it with your build's date.
+	// The SDK decides nothing from it.
+	UpdatesUntil     string                 `json:"updatesUntil,omitempty"`
 	MaxHwidSlots     *int                   `json:"maxHwidSlots,omitempty"`
 	HwidCount        *int                   `json:"hwidCount,omitempty"`
 	LicenseLabel     *string                `json:"licenseLabel,omitempty"`
@@ -792,6 +796,23 @@ func (c *Client) SessionData() map[string]interface{} {
 
 func (c *Client) GetSessionData() map[string]interface{} {
 	return c.SessionData()
+}
+
+// UpdatesUntil returns the end of the license's update window (ISO 8601), or
+// "" when the license has no window or the client holds no session. It comes
+// from the latest signed payload: a login, a renewal, a check-in (so it
+// follows a renewal of the customer's subscription while the app runs with
+// online check-ins), or the offline file, where it is the value at the time
+// the file was made. The SDK decides nothing from it: a license whose window
+// has ended logs in like any other. Compare it with the date of your build.
+func (c *Client) UpdatesUntil() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return updatesUntilFrom(c.sessionData)
+}
+
+func (c *Client) GetUpdatesUntil() string {
+	return c.UpdatesUntil()
 }
 
 func (c *Client) AppVariables() map[string]interface{} {
@@ -1302,6 +1323,7 @@ func (c *Client) applySignedResponse(
 			licenseExpiresAt = &typed
 		}
 	}
+	updatesUntil := updatesUntilFrom(payload)
 	maxHwidSlots := extractIntPtr(payload["maxHwidSlots"])
 	hwidCount := extractIntPtr(payload["hwidCount"])
 	licenseLabel := extractStringPtr(payload["licenseLabel"])
@@ -1312,6 +1334,7 @@ func (c *Client) applySignedResponse(
 			ExpiresIn:        expiresIn,
 			SessionExpiresAt: sessionExpiresAt,
 			LicenseExpiresAt: licenseExpiresAt,
+			UpdatesUntil:     updatesUntil,
 			MaxHwidSlots:     maxHwidSlots,
 			HwidCount:        hwidCount,
 			LicenseLabel:     licenseLabel,
@@ -1362,6 +1385,7 @@ func (c *Client) applySignedResponse(
 		ExpiresIn:        expiresIn,
 		SessionExpiresAt: sessionExpiresAt,
 		LicenseExpiresAt: licenseExpiresAt,
+		UpdatesUntil:     updatesUntil,
 		MaxHwidSlots:     maxHwidSlots,
 		HwidCount:        hwidCount,
 		LicenseLabel:     licenseLabel,
@@ -1596,6 +1620,17 @@ func valueAsString(value interface{}) string {
 	default:
 		return strings.TrimSpace(fmt.Sprintf("%v", value))
 	}
+}
+
+// updatesUntilFrom reads updatesUntil from a signed payload (a login, renewal
+// or check-in answer, or an offline license file): the end of the license's
+// update window as the server signed it, an ISO 8601 string. It returns ""
+// when the license has no window, which is also what a value that is not a
+// non-empty string counts as. The SDK reports the date and decides nothing
+// from it.
+func updatesUntilFrom(payload map[string]interface{}) string {
+	value, _ := payload["updatesUntil"].(string)
+	return value
 }
 
 func extractVariables(value interface{}) map[string]interface{} {

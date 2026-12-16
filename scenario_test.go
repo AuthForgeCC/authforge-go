@@ -67,7 +67,10 @@ type scenarioStep struct {
 		Authenticated    *bool           `json:"authenticated"`
 		AppVariables     json.RawMessage `json:"appVariables"`
 		LicenseVariables json.RawMessage `json:"licenseVariables"`
-		Failures         *[]string       `json:"failures"`
+		// UpdatesUntil is empty when the step does not check it, and the
+		// JSON text null when the client must report no update window.
+		UpdatesUntil json.RawMessage `json:"updatesUntil"`
+		Failures     *[]string       `json:"failures"`
 	} `json:"expect"`
 }
 
@@ -76,6 +79,7 @@ type scenarioResponse struct {
 	LifetimeSeconds  float64                `json:"lifetimeSeconds"`
 	Status           int                    `json:"status"`
 	Error            string                 `json:"error"`
+	UpdatesUntil     string                 `json:"updatesUntil"`
 	AppVariables     map[string]interface{} `json:"appVariables"`
 	LicenseVariables map[string]interface{} `json:"licenseVariables"`
 }
@@ -218,6 +222,9 @@ func (s *scenarioServer) successLocked(response scenarioResponse, body map[strin
 		"maxHwidSlots":     1,
 		"hwidCount":        1,
 	}
+	if response.UpdatesUntil != "" {
+		payload["updatesUntil"] = response.UpdatesUntil
+	}
 	if response.AppVariables != nil {
 		payload["appVariables"] = response.AppVariables
 	}
@@ -278,9 +285,14 @@ func TestSessionScenarios(t *testing.T) {
 	if len(file.Scenarios) == 0 {
 		t.Fatal("no scenarios")
 	}
+	hasUpdateWindow := false
 	for _, sc := range file.Scenarios {
 		sc := sc
+		hasUpdateWindow = hasUpdateWindow || sc.Name == "update_window"
 		t.Run(sc.Name, func(t *testing.T) { runScenario(t, &file, sc) })
+	}
+	if !hasUpdateWindow {
+		t.Fatal("the update_window scenario is missing")
 	}
 }
 
@@ -316,6 +328,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 
 	seenNonces := map[string]bool{}
 	firstHWID := ""
+	windowChecks := 0
 	for index, step := range sc.Steps {
 		where := fmt.Sprintf("step %d (%s)", index+1, step.Name)
 		clocks.advanceWall(step.Advance.Wall)
@@ -414,6 +427,24 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 		}
 		checkScenarioVariables(t, where, "app variables", step.Expect.AppVariables, client.AppVariables())
 		checkScenarioVariables(t, where, "license variables", step.Expect.LicenseVariables, client.LicenseVariables())
+		if len(step.Expect.UpdatesUntil) > 0 {
+			var expected *string
+			if err := json.Unmarshal(step.Expect.UpdatesUntil, &expected); err != nil {
+				t.Fatalf("%s: bad updatesUntil expectation %s", where, step.Expect.UpdatesUntil)
+			}
+			want := ""
+			if expected != nil {
+				want = *expected
+			}
+			if got := client.UpdatesUntil(); got != want {
+				t.Fatalf("%s: UpdatesUntil() = %q, want %q", where, got, want)
+			}
+			inData, _ := client.SessionData()["updatesUntil"].(string)
+			if inData != want {
+				t.Fatalf("%s: session data updatesUntil = %q, want %q", where, inData, want)
+			}
+			windowChecks++
+		}
 		if want := step.Expect.Failures; want != nil {
 			mu.Lock()
 			got := append([]string{}, failures[failuresFrom:]...)
@@ -422,6 +453,10 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 				t.Fatalf("%s: failures = %v, want %v", where, got, *want)
 			}
 		}
+	}
+	// The update-window scenario checks the window on each of its steps.
+	if sc.Name == "update_window" && windowChecks != len(sc.Steps) {
+		t.Fatalf("update_window checked the window on %d of %d steps", windowChecks, len(sc.Steps))
 	}
 }
 

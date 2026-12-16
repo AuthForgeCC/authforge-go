@@ -149,6 +149,7 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 | `IsAuthenticated()` | `bool` | Whether the session is live: an online session's signed lifetime not over, or an offline file not expired. Never ends the session |
 | `HwidSource()` | `string` | `machine-id`, `legacy` (no OS machine id readable; a warning went to stderr) or `override` |
 | `GetSessionData()` / `SessionData()` | `map[string]interface{}` | Payload map |
+| `GetUpdatesUntil()` / `UpdatesUntil()` | `string` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `""` when the license has none. The SDK decides nothing from it |
 | `GetAppVariables()` / `AppVariables()` | `map[string]interface{}` | App variables |
 | `GetLicenseVariables()` / `LicenseVariables()` | `map[string]interface{}` | License variables |
 
@@ -182,6 +183,22 @@ if tier, ok := vars["tier"]; ok {
 	_ = tier
 }
 ```
+
+### Update window (paid upgrades, a year of updates; only when asked)
+
+A license can carry `updatesUntil`, the date up to which the customer gets new versions. It is signed and reported; the SDK never refuses a license because of it. Gate on it only when the user asks for paid upgrades or an update window, and compare it with a build date the build writes into the app, never with the current time:
+
+```go
+// After Login(), LoginFromFile() or ActivateOffline(). buildDate is a time.Time.
+if updatesUntil := client.UpdatesUntil(); updatesUntil != "" {
+	windowEnd, err := time.Parse(time.RFC3339Nano, updatesUntil)
+	if err == nil && buildDate.After(windowEnd) {
+		// this build is outside the customer's update window
+	}
+}
+```
+
+`""` means the license has no window (do not treat it as ended). `ValidateLicense()` returns the same value as `UpdatesUntil` on its result.
 
 ### Graceful shutdown
 

@@ -27,6 +27,7 @@ Everything in this list ships in `authforge.go`, `crypto.go`, `hwid.go`, `offlin
 - **HWID v2**: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id` or `/var/lib/dbus/machine-id`, Windows `MachineGuid` from the 64-bit registry view), falling back to the legacy fingerprint (hostname + OS + arch + MAC) only when no OS id is readable, with one warning on stderr naming why. `HwidSource()` reports which (`machine-id`, `legacy` or `override`). Every AuthForge SDK derives the same HWID for the same app and machine; conformance is pinned by `hwid_vectors.json`. See [HWID source and cloned machines](#hwid-source-and-cloned-machines).
 - **`HWIDOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `HwidCount` / `MaxHwidSlots` are surfaced on `LoginResult`. A shared (unlimited-seat) key skips per-device binding.
+- **Update windows**: `UpdatesUntil()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
 - **Grace period by default, online check-ins opt-in, session renewal on by default** (see [Grace period and online check-ins](#grace-period-and-online-check-ins) and [Session renewal](#session-renewal)).
 - **Offline license files (`.authforge`)**: `LoginFromFile` / `VerifyLicenseFile` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `ActivateOffline(licenseKey, path)` exchanges a key for a lifetime, HWID-bound `.authforge` file in one online call, verifies it locally, writes it atomically and starts an offline session.
@@ -294,6 +295,32 @@ Every other code (`invalid_key`, `revoked`, `no_credits`, `rate_limited`, `syste
 
 On any failure nothing is written, an existing file at `path` is left untouched, the client is not authenticated, `OnFailure` is not called and the process is never exited. Pass `path` as `""` to authenticate without saving the file. `LoginFromFile` echoes its failures to `OnFailure` as `offline_login_failed: <code>`, so if your `OnFailure` ends the app, leave it unset in this mode (offline sessions have no background checks).
 
+## Update windows
+
+A license can carry `updatesUntil`: the date up to which the customer is entitled to new versions. You set it when you create the license, or a commerce mapping sets it from the purchase and moves it forward on each renewal. The SDK reports the date and decides nothing from it. A license whose window has ended logs in like any other, so what an out-of-window build does is your app's choice: compare the date with the build's own date.
+
+```go
+// Written into the app by your build.
+var buildDate = time.Date(2027, time.February, 10, 0, 0, 0, 0, time.UTC)
+
+if _, err := client.Login(licenseKey); err != nil {
+	return err
+}
+// An ISO 8601 string, or "": the license has no window.
+if updatesUntil := client.UpdatesUntil(); updatesUntil != "" {
+	windowEnd, err := time.Parse(time.RFC3339Nano, updatesUntil)
+	if err == nil && buildDate.After(windowEnd) {
+		// This build is newer than the customer's update window:
+		// point them at the renewal, or at the last version they are entitled to.
+	}
+}
+```
+
+- `UpdatesUntil()` reads the latest signed payload: the login, a renewal, and every check-in. With `OnlineHeartbeat: true` a renewed subscription reaches a running app at its next check-in.
+- `ValidateLicense()` and `Login()` return it as `LoginResult.UpdatesUntil`; it is empty when the license has no window.
+- In an offline file it is the value at the time the file was made (`OfflineLicense.UpdatesUntil`, also `UpdatesUntil()`). A later renewal reaches that machine only with a new file.
+- `""` means the license has no window, not that it has ended. The usual reading is "no limit".
+
 ## Migrating from HeartbeatMode
 
 `Config.HeartbeatMode` is deprecated but still works:
@@ -343,6 +370,7 @@ This means a session-style app running for 6 hours at a 15-minute check-in inter
 | `Logout()` | `void` | Stops background checks and clears all session/auth state |
 | `IsAuthenticated()` | `bool` | True while an online session's signed lifetime lasts, or an offline file has not expired. Judged when called; never ends the session or calls a callback |
 | `GetSessionData()` / `SessionData()` | `map[string]interface{}` | Full decoded payload map |
+| `GetUpdatesUntil()` / `UpdatesUntil()` | `string` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `""` when the license has none. Informational: see [Update windows](#update-windows) |
 | `GetAppVariables()` / `AppVariables()` | `map[string]interface{}` | App-scoped variables map |
 | `GetLicenseVariables()` / `LicenseVariables()` | `map[string]interface{}` | License-scoped variables map |
 

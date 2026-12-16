@@ -109,10 +109,14 @@ type OfflineLicense struct {
 	KeyID    string `json:"kid"`
 	IssuedAt string `json:"issuedAt"`
 	// ExpiresAt is nil for a lifetime file.
-	ExpiresAt        *string                `json:"expiresAt"`
-	HwidPolicy       OfflineHwidPolicy      `json:"hwid"`
-	Label            *string                `json:"label,omitempty"`
-	LicenseExpiresAt *string                `json:"licenseExpiresAt,omitempty"`
+	ExpiresAt        *string           `json:"expiresAt"`
+	HwidPolicy       OfflineHwidPolicy `json:"hwid"`
+	Label            *string           `json:"label,omitempty"`
+	LicenseExpiresAt *string           `json:"licenseExpiresAt,omitempty"`
+	// UpdatesUntil is the end of the license's update window (ISO 8601) when
+	// the file was made, or empty when it had none. Informational: a file
+	// whose window has ended verifies like any other.
+	UpdatesUntil     string                 `json:"updatesUntil,omitempty"`
 	LicenseVariables map[string]interface{} `json:"licenseVariables,omitempty"`
 	AppVariables     map[string]interface{} `json:"appVariables,omitempty"`
 	// Payload is the full decoded payload (unknown fields preserved).
@@ -246,10 +250,18 @@ func VerifyLicenseFile(file string, opts VerifyLicenseFileOptions) (*OfflineLice
 		return nil, fmt.Errorf("%w: v=%v", ErrOfflineUnsupportedVersion, raw["v"])
 	}
 
-	var lic OfflineLicense
-	if err := json.Unmarshal(decoded, &lic); err != nil {
+	// updatesUntil is informational and is read from the raw payload: the
+	// outer field takes the JSON value, whatever its type, so a value that is
+	// not a string means "no window" and never a malformed file.
+	var wire struct {
+		OfflineLicense
+		UpdatesUntil interface{} `json:"updatesUntil"`
+	}
+	if err := json.Unmarshal(decoded, &wire); err != nil {
 		return nil, ErrOfflineMalformedPayload
 	}
+	lic := wire.OfflineLicense
+	lic.UpdatesUntil = updatesUntilFrom(raw)
 	if typ, _ := raw["typ"].(string); typ != "authforge-license" {
 		return nil, ErrOfflineMalformedPayload
 	}

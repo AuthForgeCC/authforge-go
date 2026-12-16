@@ -44,6 +44,15 @@ type fakeAuthServer struct {
 	lastSignature string
 	// rateLimitNext is how many upcoming requests are answered 429 rate_limited.
 	rateLimitNext int
+	// checkInExtra is added to every check-in payload before it is signed.
+	checkInExtra map[string]interface{}
+}
+
+// setCheckInExtra makes later check-in payloads carry these fields too.
+func (s *fakeAuthServer) setCheckInExtra(extra map[string]interface{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkInExtra = extra
 }
 
 var (
@@ -70,6 +79,7 @@ func newFakeAuthServer(t *testing.T, editValidate func(payload map[string]interf
 		if rateLimited {
 			s.rateLimitNext--
 		}
+		checkInExtra := s.checkInExtra
 		s.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
@@ -102,6 +112,9 @@ func newFakeAuthServer(t *testing.T, editValidate func(payload map[string]interf
 				"timestamp":    now.UTC().Format(time.RFC3339),
 				"expiresIn":    now.Add(2 * time.Hour).Unix(),
 				"nonce":        body["nonce"],
+			}
+			for key, value := range checkInExtra {
+				payload[key] = value
 			}
 		case "/auth/selfban":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))

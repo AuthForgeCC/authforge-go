@@ -26,6 +26,28 @@ type offlineVectorCase struct {
 	PayloadBase64   string                 `json:"payloadBase64"`
 	SignatureBase64 string                 `json:"signatureBase64"`
 	Payload         map[string]interface{} `json:"payload"`
+	// ExpectUpdatesUntil is empty when the case does not have the key, and
+	// the JSON text null when the license must report no update window.
+	ExpectUpdatesUntil json.RawMessage `json:"expectUpdatesUntil"`
+}
+
+// wantUpdatesUntil is the update-window end the case expects: "" for none.
+func (c offlineVectorCase) wantUpdatesUntil(t *testing.T) string {
+	t.Helper()
+	if len(c.ExpectUpdatesUntil) == 0 {
+		t.Fatalf("case %s has no expectUpdatesUntil", c.Name)
+	}
+	var want *string
+	if err := json.Unmarshal(c.ExpectUpdatesUntil, &want); err != nil {
+		t.Fatalf("case %s: bad expectUpdatesUntil %s", c.Name, c.ExpectUpdatesUntil)
+	}
+	if want == nil {
+		return ""
+	}
+	if *want == "" {
+		t.Fatalf("case %s: expectUpdatesUntil must be null or a date", c.Name)
+	}
+	return *want
 }
 
 type offlineVectorFile struct {
@@ -102,7 +124,25 @@ func TestOfflineVectorsMatchExpectedResults(t *testing.T) {
 					t.Fatalf("canonical strings mismatch")
 				}
 			}
+			if len(c.ExpectUpdatesUntil) > 0 {
+				if err != nil {
+					t.Fatalf("a case with expectUpdatesUntil must verify, got %v", err)
+				}
+				if want := c.wantUpdatesUntil(t); lic.UpdatesUntil != want {
+					t.Fatalf("UpdatesUntil = %q, want %q", lic.UpdatesUntil, want)
+				}
+			}
 		})
+	}
+	// The update-window cases are there, so the checks above ran.
+	withWindowKey := 0
+	for _, c := range vectors.Cases {
+		if len(c.ExpectUpdatesUntil) > 0 {
+			withWindowKey++
+		}
+	}
+	if withWindowKey != 5 {
+		t.Fatalf("%d cases have expectUpdatesUntil, want 5", withWindowKey)
 	}
 }
 
