@@ -7,6 +7,10 @@
 - `UpdatesUntil()` (also `GetUpdatesUntil()`): the end of the license's update window (`updatesUntil`, ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file, or `""` when the license has none. `ValidateLicense()` and `Login()` return it as `LoginResult.UpdatesUntil`, and `VerifyLicenseFile()`, `LoginFromFile()` and `OfflineLicense()` report it as `OfflineLicense.UpdatesUntil`. The SDK decides nothing from the date: a license whose window has ended logs in like any other. Needs no change in an app that does not use it.
 - The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
 
+### Changed
+
+- **A `rate_limited` failure says which limit was hit and when the minute ends.** The server now explains a rate limit, and the error's message shows it, for example `authforge: rate limited: rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. This holds wherever a request can be rate-limited: `Login`, `ValidateLicense`, check-ins and renewals (as reported to `OnHeartbeatFailure`), `ActivateOffline` and `SelfBan`. The code is unchanged: `authforge.ErrorCode(err)` is still `rate_limited`, `errors.Is(err, authforge.ErrRateLimited)` still matches and the failure is still transient, so match on the code or the sentinel, not on the message. The text comes from the server's unsigned answer and is for display only: the SDK builds it from its own fixed sentences and two checked numbers, copies no text from the answer, decides nothing from it and does not wait on it. The retries are as before (after 2s, then 5s, then the failure is returned). `OnFailure` still receives `authforge: rate limited: rate_limited` for a rate-limited background check, because that string is all it has to tell failures apart, and the stderr warning still prints the code. An older server, or a 429 from the gateway without an error code, gives the old message `authforge: rate limited: rate_limited`.
+
 ## 3.0.1
 
 ### Package

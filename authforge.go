@@ -965,12 +965,23 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 	if c.onHeartbeatFailure != nil {
 		c.onHeartbeatFailure(failure)
 	} else if c.onFailure != nil {
-		c.onFailure(failure.Error())
+		c.onFailure(legacyFailureMessage(failure))
 	} else if failure.IsTransient() {
 		fmt.Fprintf(c.stderr, "AuthForge: background check failed (%s); retrying next interval\n", failure.Code)
 	}
 	c.inHeartbeatCallback.Store(false)
 	return failure.IsTransient() && ctx.Err() == nil
+}
+
+// legacyFailureMessage is what OnFailure receives for a background failure:
+// the failure's message. OnFailure gets no code, so an app can only tell
+// failures apart by this text; a rate limit therefore keeps the text it
+// always had, without the explanation that Error() carries.
+func legacyFailureMessage(failure *Error) string {
+	if failure.Code == "rate_limited" {
+		return mapServerError("rate_limited").Error()
+	}
+	return failure.Error()
 }
 
 // onlineCheck is one online check-in. With autoRenew, a check-in answered
@@ -1520,7 +1531,13 @@ func (c *Client) postJSON(path string, body map[string]interface{}, invokeOnNetw
 		// no_credits / app_burn_cap_reached / demo_quota_exceeded also use
 		// HTTP 429 but are not worth retrying; only retry a genuine rate limit.
 		serverError := extractServerError(parsed)
-		if serverError == "rate_limited" || (response.StatusCode == http.StatusTooManyRequests && serverError == "") {
+		if serverError == "rate_limited" {
+			// The failure reported after the last attempt explains that
+			// attempt's answer. Nothing here waits on retryAfter.
+			lastRateErr = rateLimitedError(parsed)
+			continue
+		}
+		if response.StatusCode == http.StatusTooManyRequests && serverError == "" {
 			lastRateErr = mapServerError("rate_limited")
 			continue
 		}
@@ -1578,6 +1595,65 @@ func mapServerError(serverError string) error {
 		message = sentinel.Error() + ": " + serverError
 	}
 	return &Error{Code: serverError, message: message, sentinel: sentinel}
+}
+
+// rateLimitParts is the SDK's own text for each limit the server can name;
+// %d is the number of requests a minute that limit allows.
+var rateLimitParts = map[string]string{
+	"license":        "this license was checked more than %d times in the last minute",
+	"seat":           "this device checked this license more than %d times in the last minute",
+	"device":         "this device checked this license more than %d times in the last minute",
+	"shared_license": "this license was checked more than %d times in the last minute across all its devices",
+	"ip":             "this IP address sent more than %d requests in the last minute",
+}
+
+// rateLimitedError is the failure for a rate_limited answer: the code,
+// sentinel and classification of mapServerError("rate_limited"), with the
+// message from rateLimitMessage.
+func rateLimitedError(response map[string]interface{}) error {
+	return &Error{
+		Code:     "rate_limited",
+		message:  ErrRateLimited.Error() + ": " + rateLimitMessage(response),
+		sentinel: ErrRateLimited,
+	}
+}
+
+// rateLimitMessage says which limit a rate_limited answer hit and when the
+// current minute ends, from the answer's limit, limitPerMinute and
+// retryAfter fields. The answer is not signed, so the text is for display
+// only: limit selects one of the SDK's own sentences, the two numbers are
+// used only when they are whole and in range, and no text from the answer is
+// copied. An answer without usable fields (an older server) gives the bare
+// "rate_limited".
+func rateLimitMessage(response map[string]interface{}) string {
+	message := "rate_limited"
+	separator := ": "
+	if name, ok := response["limit"].(string); ok {
+		if part, known := rateLimitParts[name]; known {
+			if perMinute, ok := wholeNumberBetween(response["limitPerMinute"], 1, 100000); ok {
+				message += separator + fmt.Sprintf(part, perMinute)
+				separator = "; "
+			}
+		}
+	}
+	if seconds, ok := wholeNumberBetween(response["retryAfter"], 1, 60); ok {
+		unit := "seconds"
+		if seconds == 1 {
+			unit = "second"
+		}
+		message += separator + fmt.Sprintf("retry in %d %s", seconds, unit)
+	}
+	return message
+}
+
+// wholeNumberBetween returns value when it is a JSON number without a
+// fraction from lowest to highest. A string, a bool and null are not numbers.
+func wholeNumberBetween(value interface{}, lowest int, highest int) (int, bool) {
+	number, ok := value.(float64)
+	if !ok || number != math.Trunc(number) || number < float64(lowest) || number > float64(highest) {
+		return 0, false
+	}
+	return int(number), true
 }
 
 // extractServerError returns the response's error code. Codes this SDK
