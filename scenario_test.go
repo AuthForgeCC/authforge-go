@@ -44,6 +44,8 @@ type scenarioCase struct {
 		OnlineHeartbeat   bool    `json:"onlineHeartbeat"`
 		HeartbeatInterval float64 `json:"heartbeatInterval"`
 		AutoRenew         bool    `json:"autoRenew"`
+		// WithoutAppSecret: the client is created with no app secret.
+		WithoutAppSecret bool `json:"withoutAppSecret"`
 	} `json:"config"`
 	Steps []scenarioStep `json:"steps"`
 }
@@ -86,6 +88,8 @@ type scenarioResponse struct {
 
 type scenarioRequest struct {
 	path string
+	// body is the request's JSON object. A key sent with a null or empty
+	// value is still a key of it, which is what "absent" is checked against.
 	body map[string]interface{}
 	// token is the sessionToken of the last success response sent before
 	// this request arrived.
@@ -301,9 +305,13 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 
 	var mu sync.Mutex
 	var failures []string
+	appSecret := file.App.AppSecret
+	if sc.Config.WithoutAppSecret {
+		appSecret = ""
+	}
 	client, err := New(Config{
 		AppID:             file.App.AppID,
-		AppSecret:         file.App.AppSecret,
+		AppSecret:         appSecret,
 		PublicKey:         file.PublicKey,
 		APIBaseURL:        server.url(),
 		HeartbeatInterval: time.Duration(sc.Config.HeartbeatInterval * float64(time.Second)),
@@ -398,7 +406,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 				}
 			}
 			for _, key := range want.Absent {
-				if _, present := got.body[key]; present {
+				if scenarioBodyHasKey(got.body, key) {
 					t.Fatalf("%s: request %d (%s) must not carry %q", where, i+1, got.path, key)
 				}
 			}
@@ -410,7 +418,8 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 		if len(step.Expect.Login) > 0 {
 			var succeeded bool
 			var refused struct {
-				Error string `json:"error"`
+				Error   string `json:"error"`
+				Message string `json:"message"`
 			}
 			if json.Unmarshal(step.Expect.Login, &succeeded) == nil {
 				if succeeded != (loginErr == nil) {
@@ -420,6 +429,8 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 				t.Fatalf("%s: bad login expectation %s", where, step.Expect.Login)
 			} else if loginErr == nil || ErrorCode(loginErr) != refused.Error {
 				t.Fatalf("%s: login error = %v (code %q), want %s", where, loginErr, ErrorCode(loginErr), refused.Error)
+			} else if refused.Message != "" && !strings.Contains(loginErr.Error(), refused.Message) {
+				t.Fatalf("%s: login error text = %q, want it to contain %q", where, loginErr.Error(), refused.Message)
 			}
 		}
 		if want := step.Expect.Authenticated; want != nil && client.IsAuthenticated() != *want {
@@ -474,6 +485,76 @@ func checkScenarioVariables(t *testing.T, where, what string, expected json.RawM
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%s: %s = %v, want %v", where, what, got, want)
+	}
+}
+
+// scenarioBodyHasKey reports whether a request's JSON object has key at all,
+// whatever its value: "absent" forbids the key, not just a value.
+func scenarioBodyHasKey(body map[string]interface{}, key string) bool {
+	_, present := body[key]
+	return present
+}
+
+// The harness itself: "absent" must fail for a key sent empty or null, and
+// the new scenario must be in the file with the conventions it relies on.
+func TestScenarioHarnessConventions(t *testing.T) {
+	for _, raw := range []string{`{"appSecret":""}`, `{"appSecret":null}`, `{"appSecret":"s"}`} {
+		var body map[string]interface{}
+		if err := json.Unmarshal([]byte(raw), &body); err != nil {
+			t.Fatal(err)
+		}
+		if !scenarioBodyHasKey(body, "appSecret") {
+			t.Fatalf("%s carries appSecret; the absent check must see it", raw)
+		}
+	}
+	var without map[string]interface{}
+	if err := json.Unmarshal([]byte(`{"appId":"a"}`), &without); err != nil {
+		t.Fatal(err)
+	}
+	if scenarioBodyHasKey(without, "appSecret") {
+		t.Fatal("a body without the key must pass the absent check")
+	}
+
+	raw, err := os.ReadFile("session_scenario_vectors.json")
+	if err != nil {
+		t.Fatalf("read scenarios: %v", err)
+	}
+	var file scenarioFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("parse scenarios: %v", err)
+	}
+	var found *scenarioCase
+	for i := range file.Scenarios {
+		if file.Scenarios[i].Name == "no_app_secret" {
+			found = &file.Scenarios[i]
+		} else if file.Scenarios[i].Config.WithoutAppSecret {
+			t.Fatalf("scenario %s is not expected to run without the app secret", file.Scenarios[i].Name)
+		}
+	}
+	if found == nil || !found.Config.WithoutAppSecret {
+		t.Fatal("the no_app_secret scenario, with config.withoutAppSecret, should be in the file")
+	}
+	absentChecks, messageChecks := 0, 0
+	for _, step := range found.Steps {
+		for _, request := range step.Expect.Requests {
+			for _, key := range request.Absent {
+				if key == "appSecret" {
+					absentChecks++
+				}
+			}
+		}
+		var refused struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(step.Expect.Login, &refused) == nil && refused.Message != "" {
+			messageChecks++
+			if refused.Message != appSecretRequiredMessage {
+				t.Fatalf("the scenario's message %q is not the SDK's %q", refused.Message, appSecretRequiredMessage)
+			}
+		}
+	}
+	if absentChecks == 0 || messageChecks == 0 {
+		t.Fatalf("no_app_secret has %d absent checks for appSecret and %d message checks, want some of each", absentChecks, messageChecks)
 	}
 }
 

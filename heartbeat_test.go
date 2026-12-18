@@ -250,6 +250,7 @@ func TestHeartbeatDefinitiveCodesInvalidateSession(t *testing.T) {
 		{"app_disabled", 403, ErrAppDisabled},
 		{"session_expired", 401, ErrSessionExpired},
 		{"invalid_app", 401, ErrInvalidApp},
+		{"app_secret_required", 401, ErrAppSecretRequired},
 		{"malformed_request", 400, ErrBadRequest},
 	}
 	for _, tc := range cases {
@@ -769,7 +770,8 @@ func TestHeartbeatFailureForReplacedSessionIsDropped(t *testing.T) {
 
 func TestIsTransientClassification(t *testing.T) {
 	definitive := []string{
-		"revoked", "expired", "hwid_mismatch", "blocked", "session_expired", "malformed_request", "app_disabled", "invalid_app", "signature_mismatch",
+		"revoked", "expired", "hwid_mismatch", "blocked", "session_expired", "malformed_request", "app_disabled", "invalid_app",
+		"app_secret_required", "signature_mismatch",
 		"offline_activation_disabled", "offline_activation_requires_perpetual", "offline_activation_requires_seats",
 		"offline_activation_limit_reached", "offline_file_rejected",
 	}

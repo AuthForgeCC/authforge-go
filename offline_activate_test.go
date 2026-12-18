@@ -387,31 +387,50 @@ func TestActivateOfflineWithoutPathAuthenticatesOnly(t *testing.T) {
 	}
 }
 
-func TestActivateOfflineRequiresAppSecretWithoutRequest(t *testing.T) {
+// A client without an app secret is not refused locally any more: the
+// activation request is sent, without an appSecret field, and an app that
+// requires its secret answers app_secret_required. The license key is still
+// checked before any request.
+func TestActivateOfflineWithoutAppSecretSendsRequest(t *testing.T) {
 	vectors := loadSelfServeVectors(t)
-	srv := newActivationServer(t, 500, []byte(`{"status":"failed","error":"system_error"}`))
-	client, _ := newSelfServeClient(t, vectors, srv.URL, func(c *Config) { c.AppSecret = "" })
+	srv := newActivationServer(t, 401, []byte(`{"status":"failed","error":"app_secret_required"}`))
+	client, failures := newSelfServeClient(t, vectors, srv.URL, func(c *Config) { c.AppSecret = "" })
 
 	path := filepath.Join(t.TempDir(), "license.authforge")
-	err := client.ActivateOffline(vectors.Config.LicenseKey, path)
-	if err == nil || err.Error() != client.requireAppSecret().Error() {
-		t.Fatalf("expected the app-secret-required error, got %v", err)
-	}
-	if n := len(srv.recorded()); n != 0 {
-		t.Fatalf("missing app secret must fail before any request, saw %d", n)
-	}
-	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
-		t.Fatal("nothing may be written without an app secret")
-	}
-	if client.IsAuthenticated() {
-		t.Fatal("must not authenticate")
-	}
-
 	if err := client.ActivateOffline("  ", path); err == nil {
 		t.Fatal("expected license key required error")
 	}
 	if n := len(srv.recorded()); n != 0 {
 		t.Fatalf("empty license key must fail before any request, saw %d", n)
+	}
+
+	err := client.ActivateOffline(vectors.Config.LicenseKey, path)
+	if !errors.Is(err, ErrAppSecretRequired) || ErrorCode(err) != "app_secret_required" || IsTransient(err) {
+		t.Fatalf("err = %v (code %q), want a definitive app_secret_required", err, ErrorCode(err))
+	}
+	if !strings.Contains(err.Error(), appSecretRequiredMessage) {
+		t.Fatalf("message %q should say what to change", err.Error())
+	}
+	requests := srv.recorded()
+	if len(requests) != 1 {
+		t.Fatalf("a missing app secret is not refused locally and app_secret_required is not retried; saw %d requests", len(requests))
+	}
+	gotFields := make([]string, 0, len(requests[0].body))
+	for k := range requests[0].body {
+		gotFields = append(gotFields, k)
+	}
+	sort.Strings(gotFields)
+	if want := []string{"appId", "hwid", "licenseKey", "nonce"}; !reflect.DeepEqual(gotFields, want) {
+		t.Fatalf("body fields = %v, want exactly %v (no appSecret)", gotFields, want)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatal("nothing may be written when the activation is refused")
+	}
+	if client.IsAuthenticated() {
+		t.Fatal("must not authenticate")
+	}
+	if len(*failures) != 0 {
+		t.Fatalf("ActivateOffline must not call OnFailure: %v", *failures)
 	}
 }
 

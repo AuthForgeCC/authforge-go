@@ -62,6 +62,12 @@ var (
 	ErrBadRequest            = errors.New("authforge: bad request")
 	ErrServerError           = errors.New("authforge: server error")
 	ErrSignatureMismatch     = errors.New("authforge: signature verification failed")
+	// ErrAppSecretRequired matches app_secret_required: the app requires its
+	// app secret and the request sent none (the client has no
+	// Config.AppSecret). It is definitive: set Config.AppSecret, or stop
+	// requiring the secret in the AuthForge dashboard under the app's
+	// Settings, General, "App secret requirement".
+	ErrAppSecretRequired = errors.New("authforge: app secret required")
 	// Self-serve offline activation (ActivateOffline) refusals.
 	ErrOfflineActivationDisabled          = errors.New("authforge: offline activation disabled for this app")
 	ErrOfflineActivationRequiresPerpetual = errors.New("authforge: offline activation requires a perpetual license")
@@ -79,6 +85,7 @@ var (
 
 var serverErrorSentinels = map[string]error{
 	"invalid_app":             ErrInvalidApp,
+	"app_secret_required":     ErrAppSecretRequired,
 	"invalid_key":             ErrInvalidKey,
 	"expired":                 ErrExpired,
 	"revoked":                 ErrRevoked,
@@ -104,6 +111,14 @@ var serverErrorSentinels = map[string]error{
 	"offline_file_rejected":                 ErrOfflineFileRejected,
 }
 
+// appSecretRequiredMessage is what an app_secret_required failure says after
+// the sentinel's text: the app requires its app secret and this client sent
+// none. The failure is final until the client is given the secret or the
+// app's setting is changed, so the message names both.
+const appSecretRequiredMessage = "app_secret_required: this app requires its app secret and the request sent none. " +
+	"Give the client the app secret, or stop requiring it in the AuthForge dashboard: " +
+	"the app's Settings, General, App secret requirement"
+
 // Codes where AuthForge definitively rejected the session or license. Every
 // other code is transient: network_error, timeout, rate_limited,
 // system_error, server_error, no_credits, demo_quota_exceeded,
@@ -111,15 +126,16 @@ var serverErrorSentinels = map[string]error{
 // invalid_json_response, unexpected_response, SDK-local codes such as
 // nonce_mismatch, and codes this SDK version doesn't know yet.
 var definitiveErrorCodes = map[string]struct{}{
-	"revoked":            {},
-	"expired":            {},
-	"hwid_mismatch":      {},
-	"blocked":            {},
-	"session_expired":    {},
-	"malformed_request":  {},
-	"app_disabled":       {},
-	"invalid_app":        {},
-	"signature_mismatch": {},
+	"revoked":             {},
+	"expired":             {},
+	"hwid_mismatch":       {},
+	"blocked":             {},
+	"session_expired":     {},
+	"malformed_request":   {},
+	"app_disabled":        {},
+	"invalid_app":         {},
+	"app_secret_required": {},
+	"signature_mismatch":  {},
 
 	"offline_activation_disabled":           {},
 	"offline_activation_requires_perpetual": {},
@@ -139,6 +155,11 @@ var serverErrorCodeRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // "timeout", "http_error_502", "signature_mismatch", ...). errors.Is still
 // matches the sentinel errors (ErrRevoked, ErrHwidMismatch, ...) and the
 // underlying transport error.
+//
+// For a server code, Error() is the sentinel's text followed by the code,
+// for example "authforge: license revoked: revoked". For app_secret_required
+// it goes on to say what to change (set Config.AppSecret, or stop requiring
+// the secret in the dashboard); Code stays "app_secret_required".
 type Error struct {
 	Code     string
 	message  string
@@ -163,17 +184,18 @@ func (e *Error) Unwrap() []error {
 
 // IsTransient reports whether retrying later can succeed: every code except
 // the definitive revoked, expired, hwid_mismatch, blocked, session_expired,
-// malformed_request, app_disabled, invalid_app, signature_mismatch, the
-// offline_activation_* refusals and offline_file_rejected. Unknown codes are
-// transient.
+// malformed_request, app_disabled, invalid_app, app_secret_required,
+// signature_mismatch, the offline_activation_* refusals and
+// offline_file_rejected. Unknown codes are transient.
 func (e *Error) IsTransient() bool {
 	return isTransientCode(e.Code)
 }
 
 // IsFatal reports whether AuthForge definitively rejected the session or
 // license (revoked, expired, hwid_mismatch, blocked, session_expired,
-// malformed_request, app_disabled, invalid_app, signature_mismatch, the
-// offline_activation_* refusals, offline_file_rejected).
+// malformed_request, app_disabled, invalid_app, app_secret_required,
+// signature_mismatch, the offline_activation_* refusals,
+// offline_file_rejected).
 func (e *Error) IsFatal() bool {
 	return !e.IsTransient()
 }
@@ -230,9 +252,14 @@ func (k SessionKind) String() string {
 
 type Config struct {
 	AppID string
-	// AppSecret authenticates online APIs (Login, ValidateLicense, SelfBan).
-	// Leave empty for offline-only clients (LoginFromFile). Air-gapped
-	// builds should not ship the secret.
+	// AppSecret is optional. It is needed only while the app requires its app
+	// secret (the app's Settings, General, "App secret requirement" in the
+	// dashboard): such an app answers a request without it
+	// app_secret_required. Leave it empty for an app that does not require
+	// it, and the client sends no secret on Login, ValidateLicense, renewal,
+	// SelfBan and ActivateOffline; the build then contains nothing secret.
+	// Also leave it empty for offline-only clients (LoginFromFile). When
+	// set, it is sent as before.
 	AppSecret string
 	// PublicKey is the trusted Ed25519 public key (base64-encoded). For the
 	// common single-key case set this directly; during a server-side rotation
@@ -506,9 +533,9 @@ func New(cfg Config) (*Client, error) {
 	return client, nil
 }
 
-// checkAPIBaseURL refuses an http:// base URL, which would send the app
-// secret and license keys unencrypted, unless it points at this machine
-// (127.0.0.1, ::1 or localhost) for local testing.
+// checkAPIBaseURL refuses an http:// base URL, which would send license keys
+// (and the app secret, when there is one) unencrypted, unless it points at
+// this machine (127.0.0.1, ::1 or localhost) for local testing.
 func checkAPIBaseURL(baseURL string) error {
 	parsed, err := url.Parse(baseURL)
 	switch {
@@ -576,11 +603,14 @@ func (c *Client) HwidSource() string {
 	return c.hwidSource
 }
 
-func (c *Client) requireAppSecret() error {
-	if strings.TrimSpace(c.appSecret) == "" {
-		return fmt.Errorf("authforge: app secret is required for online APIs; omit it only for LoginFromFile")
+// withAppSecret adds the appSecret field to a request body when the client
+// has a secret. A client without one sends no appSecret field at all, never
+// an empty one.
+func (c *Client) withAppSecret(body map[string]interface{}) map[string]interface{} {
+	if c.appSecret != "" {
+		body["appSecret"] = c.appSecret
 	}
-	return nil
+	return body
 }
 
 func (c *Client) Login(licenseKey string) (*LoginResult, error) {
@@ -611,12 +641,13 @@ func (c *Client) ValidateLicense(licenseKey string) (*LoginResult, error) {
 
 // SelfBan reports this device to AuthForge (POST /auth/selfban) when the app
 // detects tampering: with a session it sends the session token, otherwise
-// the license key and app secret. blacklistHwid blocks this device,
-// blacklistIP blocks the caller's IP address, and revokeLicense revokes the
-// license (with a session only; without one the SDK sends false). Pass
-// false for blacklistIP unless you mean it: an IP is often shared (an
-// office, a school, a mobile carrier), and blocking it locks out everyone
-// behind it.
+// the license key (and the app secret when the client has one; an app that
+// requires it answers app_secret_required without). blacklistHwid blocks
+// this device, blacklistIP blocks the caller's IP address, and revokeLicense
+// revokes the license (with a session only; without one the SDK sends
+// false). Pass false for blacklistIP unless you mean it: an IP is often
+// shared (an office, a school, a mobile carrier), and blocking it locks out
+// everyone behind it.
 func (c *Client) SelfBan(
 	licenseKey string,
 	sessionToken string,
@@ -670,24 +701,20 @@ func (c *Client) SelfBan(
 	if resolvedLicense == "" {
 		return nil, fmt.Errorf("authforge: missing license key")
 	}
-	if err := c.requireAppSecret(); err != nil {
-		return nil, err
-	}
 
 	nonce, err := generateNonce()
 	if err != nil {
 		return nil, err
 	}
-	body := map[string]interface{}{
+	body := c.withAppSecret(map[string]interface{}{
 		"appId":         c.appID,
-		"appSecret":     c.appSecret,
 		"licenseKey":    resolvedLicense,
 		"hwid":          hwid,
 		"nonce":         nonce,
 		"revokeLicense": false,
 		"blacklistHwid": blacklistHwid,
 		"blacklistIp":   blacklistIP,
-	}
+	})
 	response, err := c.postJSON("/auth/selfban", body, true)
 	if err != nil {
 		return nil, err
@@ -840,21 +867,17 @@ func (c *Client) validateWithRateLimitRetry(licenseKey string) (*LoginResult, er
 }
 
 func (c *Client) validateOnce(licenseKey string, persistSession bool, invokeOnNetworkFailure bool) (*LoginResult, error) {
-	if err := c.requireAppSecret(); err != nil {
-		return nil, err
-	}
 	nonce, err := generateNonce()
 	if err != nil {
 		return nil, err
 	}
 
-	body := map[string]interface{}{
+	body := c.withAppSecret(map[string]interface{}{
 		"appId":      c.appID,
-		"appSecret":  c.appSecret,
 		"licenseKey": licenseKey,
 		"hwid":       c.hwid,
 		"nonce":      nonce,
-	}
+	})
 	if c.sessionTTLSeconds > 0 {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
@@ -976,10 +999,15 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 // legacyFailureMessage is what OnFailure receives for a background failure:
 // the failure's message. OnFailure gets no code, so an app can only tell
 // failures apart by this text; a rate limit therefore keeps the text it
-// always had, without the explanation that Error() carries.
+// always had, without the explanation that Error() carries, and
+// app_secret_required reaches it in the form every server code has there,
+// the sentinel's text and the code, also without the explanation.
 func legacyFailureMessage(failure *Error) string {
 	if failure.Code == "rate_limited" {
 		return mapServerError("rate_limited").Error()
+	}
+	if failure.Code == "app_secret_required" {
+		return ErrAppSecretRequired.Error() + ": app_secret_required"
 	}
 	return failure.Error()
 }
@@ -1150,9 +1178,10 @@ func (c *Client) serverHeartbeat(generation uint64) error {
 }
 
 // renew asks POST /auth/renew for a new session for the license and device
-// of the current one. The request carries what Login sends (the app secret,
-// not the old session token, which may have expired or been signed with a
-// rotated secret), and the response is checked as a Login response is.
+// of the current one. The request carries what Login sends (the license key
+// and, when the client has one, the app secret; not the old session token,
+// which may have expired or been signed with a rotated secret), and the
+// response is checked as a Login response is.
 func (c *Client) renew(generation uint64) error {
 	c.mu.Lock()
 	if c.sessionGeneration != generation {
@@ -1167,13 +1196,12 @@ func (c *Client) renew(generation uint64) error {
 	if err != nil {
 		return err
 	}
-	body := map[string]interface{}{
+	body := c.withAppSecret(map[string]interface{}{
 		"appId":      c.appID,
-		"appSecret":  c.appSecret,
 		"licenseKey": licenseKey,
 		"hwid":       c.hwid,
 		"nonce":      nonce,
-	}
+	})
 	if c.sessionTTLSeconds > 0 {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
@@ -1588,11 +1616,18 @@ func transportErrorCode(err error) string {
 	return "network_error"
 }
 
+// mapServerError is the failure for a server error code: the code, its
+// sentinel and a message made of the sentinel's text and the code. For
+// app_secret_required the message goes on to say what to change
+// (appSecretRequiredMessage); the code stays bare.
 func mapServerError(serverError string) error {
 	sentinel := serverErrorSentinels[serverError]
 	message := "authforge: " + serverError
 	if sentinel != nil {
 		message = sentinel.Error() + ": " + serverError
+	}
+	if serverError == "app_secret_required" {
+		message = ErrAppSecretRequired.Error() + ": " + appSecretRequiredMessage
 	}
 	return &Error{Code: serverError, message: message, sentinel: sentinel}
 }

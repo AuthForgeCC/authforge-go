@@ -9,8 +9,10 @@ package authforge
 // bytes back for free) and returns the signed file. The SDK verifies the file
 // locally before writing it, then authenticates exactly as LoginFromFile does.
 //
-// This is distinct from air-gapped offline files: it needs the App Secret,
-// because it is an online call. Air-gapped builds still ship without it.
+// This is distinct from air-gapped offline files: it is an online call. It
+// sends the App Secret when the client has one, and an app that requires its
+// app secret refuses it without (app_secret_required). Air-gapped builds
+// never need the secret.
 
 import (
 	"fmt"
@@ -42,8 +44,10 @@ type offlineActivation struct {
 // authenticated exactly as after LoginFromFile: SessionKindOffline, variables
 // and OfflineLicense() populated, no background checks.
 //
-// Requires Config.AppSecret. Re-activating a machine that already has a file
-// is free; a new machine costs the app owner 2 credits.
+// Sends Config.AppSecret when it is set; an app that requires its app secret
+// refuses a call without it (app_secret_required). Re-activating a machine
+// that already has a file is free; a new machine costs the app owner 2
+// credits.
 //
 // Failures are *Error values (ErrorCode / errors.Is). Server refusals keep
 // their code: offline_activation_disabled, offline_activation_requires_perpetual,
@@ -63,21 +67,17 @@ func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, e
 	if trimmedLicense == "" {
 		return nil, fmt.Errorf("authforge: license key is required")
 	}
-	if err := c.requireAppSecret(); err != nil {
-		return nil, err
-	}
 	nonce, err := generateNonce()
 	if err != nil {
 		return nil, err
 	}
 
-	body := map[string]interface{}{
+	body := c.withAppSecret(map[string]interface{}{
 		"appId":      c.appID,
-		"appSecret":  c.appSecret,
 		"licenseKey": trimmedLicense,
 		"hwid":       c.hwid,
 		"nonce":      nonce,
-	}
+	})
 
 	// Same retry policy as Login; failures are returned, never sent to
 	// OnFailure, so a refused activation can't trigger an app's exit path.

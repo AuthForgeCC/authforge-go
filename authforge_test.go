@@ -116,21 +116,45 @@ func TestConfigRequiresPublicKey(t *testing.T) {
 	}
 }
 
+// A client without an app secret is not refused locally any more: Login
+// sends the request, without an appSecret field, and the server's answer is
+// the result.
 func TestNewAllowsEmptyAppSecret(t *testing.T) {
 	vectors := loadVectors(t)
+	var bodies []map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"status":"failed","error":"app_secret_required"}`))
+	}))
+	t.Cleanup(srv.Close)
+
 	client, err := New(Config{
-		AppID:     "app",
-		PublicKey: vectors.PublicKey,
+		AppID:      "app",
+		PublicKey:  vectors.PublicKey,
+		APIBaseURL: srv.URL,
 	})
 	if err != nil {
 		t.Fatalf("empty app secret should be allowed: %v", err)
 	}
 	_, err = client.Login("XXXX-XXXX-XXXX-XXXX")
-	if err == nil {
-		t.Fatal("expected Login to require app secret")
+	if len(bodies) != 1 {
+		t.Fatalf("Login without an app secret should send one request, sent %d", len(bodies))
 	}
-	if !strings.Contains(err.Error(), "app secret is required for online APIs") {
-		t.Fatalf("unexpected error: %v", err)
+	if _, has := bodies[0]["appSecret"]; has {
+		t.Fatalf("the request must not carry appSecret: %v", bodies[0])
+	}
+	if bodies[0]["appId"] != "app" || bodies[0]["licenseKey"] != "XXXX-XXXX-XXXX-XXXX" {
+		t.Fatalf("unexpected request: %v", bodies[0])
+	}
+	if ErrorCode(err) != "app_secret_required" {
+		t.Fatalf("err = %v (code %q), want the server's app_secret_required", err, ErrorCode(err))
+	}
+	if strings.Contains(err.Error(), "app secret is required for online APIs") {
+		t.Fatalf("the local refusal is gone, got %v", err)
 	}
 }
 
