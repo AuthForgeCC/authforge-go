@@ -46,7 +46,7 @@ The module is **`github.com/AuthForgeCC/authforge-go/v3`** (Go puts the major ve
 go get github.com/AuthForgeCC/authforge-go/v3@v3.0.1
 ```
 
-Pin a **`v3.x.y` tag you have pushed** (for example **`@v3.0.0`**). 2.x releases stay available at `github.com/AuthForgeCC/authforge-go/v3`, and 1.x at the old path `github.com/AuthForgeCC/authforge-go`. Without an `@` suffix, `go get` resolves **`@latest`** once the proxy has indexed the tag.
+Pin a **`v3.x.y` tag you have pushed** (for example **`@v3.0.0`**). 2.x releases stay available at `github.com/AuthForgeCC/authforge-go/v2`, and 1.x at the old path `github.com/AuthForgeCC/authforge-go`. Without an `@` suffix, `go get` resolves **`@latest`** once the proxy has indexed the tag.
 
 ### Local module with `replace` (forks, air-gapped builds, or hacking on the SDK)
 
@@ -58,7 +58,7 @@ module example.com/myapp
 
 go 1.21
 
-require github.com/AuthForgeCC/authforge-go/v3 v0.0.0
+require github.com/AuthForgeCC/authforge-go/v3 v3.0.0
 
 replace github.com/AuthForgeCC/authforge-go/v3 => ../path/to/authforge-go
 ```
