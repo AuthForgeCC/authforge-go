@@ -52,7 +52,6 @@ func main() {
 	licenseLost := make(chan *authforge.Error, 1)
 	client, err := authforge.New(authforge.Config{
 		AppID:     "YOUR_APP_ID",
-		AppSecret: "YOUR_APP_SECRET", // leave this line out if the app does not require the app secret
 		PublicKey: "YOUR_PUBLIC_KEY", // required: base64 Ed25519 key from the dashboard
 		OnHeartbeatFailure: func(err *authforge.Error) {
 			if err.IsTransient() {
@@ -100,6 +99,8 @@ func main() {
 	}
 }
 ```
+
+If the app requires its app secret, add `AppSecret: "YOUR_APP_SECRET"`. A new app does not require it; ask the user if unsure.
 
 ## Constructor parameters (`Config`)
 
@@ -282,7 +283,7 @@ OnHeartbeatFailure: func(err *authforge.Error) {
 
 ## Do NOT
 
-- Do not add the app secret to a build whose app does not require it: leave `AppSecret` empty; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not add the app secret to a build whose app does not require it: leave `AppSecret` empty; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it: it is definitive: the app requires its app secret and the client has none; set `AppSecret`, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `LoginFromFile` builds: leave `AppSecret` empty; verification only needs app id + public key

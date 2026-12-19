@@ -87,7 +87,6 @@ func main() {
 	licenseLost := make(chan *authforge.Error, 1)
 	client, err := authforge.New(authforge.Config{
 		AppID:     "YOUR_APP_ID",
-		AppSecret: "YOUR_APP_SECRET", // leave this line out if your app does not require the app secret
 		PublicKey: "YOUR_PUBLIC_KEY",
 		OnHeartbeatFailure: func(err *authforge.Error) {
 			if err.IsTransient() {
@@ -116,6 +115,8 @@ func main() {
 	os.Exit(1)
 }
 ```
+
+If your app requires its app secret, add `AppSecret: "YOUR_APP_SECRET"`: see [Without the app secret](#without-the-app-secret).
 
 To enable online check-ins instead, add `OnlineHeartbeat: true` (and optionally tune `HeartbeatInterval`).
 
@@ -236,8 +237,8 @@ File format (version 1): PEM-style armor with informational headers, a base64 JS
 
 Each app has a setting in the AuthForge dashboard, under the app's Settings, General, "App secret requirement":
 
-- **The app requires its app secret** (every app until its owner changes the setting): set `AppSecret`. A request without it is answered `app_secret_required`.
-- **The app does not require it**: leave `AppSecret` empty. The client then sends no secret on `Login`, `ValidateLicense`, a renewal, `SelfBan` and `ActivateOffline`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
+- **The app requires its app secret** (an app created while new apps still required it, until its owner changes the setting; or an app whose owner chose to require it): set `AppSecret`. A request without it is answered `app_secret_required`.
+- **The app does not require it** (every new app): leave `AppSecret` empty. The client then sends no secret on `Login`, `ValidateLicense`, a renewal, `SelfBan` and `ActivateOffline`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
 
 ```go
 client, err := authforge.New(authforge.Config{
@@ -267,7 +268,6 @@ const licensePath = "license.authforge" // for example under os.UserConfigDir()
 
 client, err := authforge.New(authforge.Config{
 	AppID:     "YOUR_APP_ID",
-	AppSecret: "YOUR_APP_SECRET", // leave this line out if your app does not require the app secret
 	PublicKey: "YOUR_PUBLIC_KEY",
 })
 if err != nil {
@@ -297,6 +297,8 @@ if _, err := client.LoginFromFile(licensePath); err != nil {
 // Authenticated offline: client.GetSessionKind() == authforge.SessionKindOffline
 fmt.Println(client.LicenseVariables())
 ```
+
+If your app requires its app secret, add `AppSecret: "YOUR_APP_SECRET"`: see [Without the app secret](#without-the-app-secret).
 
 Errors are `*authforge.Error` values. The activation-specific codes are all fatal (`IsFatal()`):
 
