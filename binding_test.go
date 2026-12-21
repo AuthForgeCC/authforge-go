@@ -1,6 +1,8 @@
 package authforge
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -58,6 +60,34 @@ func TestCheckInResponseForAnotherDeviceOrLicenseEndsSession(t *testing.T) {
 		h.expectReported(t)
 		h.expectLive(t, "token.heartbeat")
 	})
+}
+
+// An answer that is not signed with the app's key has the documented code, for
+// Login and for ValidateLicense, and is still the bare sentinel.
+func TestErrorCodeOfAnInvalidSignature(t *testing.T) {
+	otherKey, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newFakeAuthServer(t, nil)
+	client := newFakeServerClient(t, srv, func(cfg *Config) {
+		cfg.PublicKey = base64.StdEncoding.EncodeToString(otherKey)
+	})
+	for name, call := range map[string]func(string) (*LoginResult, error){
+		"Login":           client.Login,
+		"ValidateLicense": client.ValidateLicense,
+	} {
+		result, err := call("LICENSE-KEY")
+		if result != nil || !errors.Is(err, ErrSignatureMismatch) {
+			t.Fatalf("%s = %v, %v, want ErrSignatureMismatch", name, result, err)
+		}
+		if ErrorCode(err) != "signature_mismatch" || IsTransient(err) {
+			t.Fatalf("%s: code %q (transient %v), want a fatal signature_mismatch", name, ErrorCode(err), IsTransient(err))
+		}
+	}
+	if code := ErrorCode(errors.New("something else")); code != "" {
+		t.Fatalf("ErrorCode of another error = %q, want none", code)
+	}
 }
 
 func TestHTTPBaseURLOnlyForThisMachine(t *testing.T) {

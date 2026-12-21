@@ -213,6 +213,11 @@ func ErrorCode(err error) string {
 	if errors.As(err, &afErr) {
 		return afErr.Code
 	}
+	// Login and ValidateLicense return the sentinel itself for an answer with
+	// an invalid signature.
+	if errors.Is(err, ErrSignatureMismatch) {
+		return "signature_mismatch"
+	}
 	return ""
 }
 
