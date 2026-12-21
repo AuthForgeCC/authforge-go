@@ -334,8 +334,9 @@ type Config struct {
 	// AppVersion is the version of your own app, for example "2.4.1". It is
 	// sent with Login, ValidateLicense, a renewal and ActivateOffline and
 	// recorded in the app's auth log; AuthForge decides nothing from it. Up
-	// to 64 characters: letters, digits, spaces and . _ + - ( ); the server
-	// ignores a value of another form. Left empty, nothing is sent.
+	// to 64 characters: ASCII letters, digits, spaces and . _ + - ( ),
+	// starting with a letter or a digit; the server ignores a value of another
+	// form. Left empty, nothing is sent.
 	AppVersion string
 }
 

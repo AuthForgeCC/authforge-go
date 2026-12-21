@@ -138,7 +138,7 @@ To enable online check-ins instead, add `OnlineHeartbeat: true` (and optionally 
 | `RequestTimeout` | `time.Duration` | `15 * time.Second` | HTTP timeout per request |
 | `SessionTTL` | `time.Duration` | `0` (server default: 24h) | Session lifetime requested on `Login` and on renewal. Server clamps to `[1h, 7d]`; out-of-range values are silently clamped. Check-ins refresh the session while preserving the requested TTL. |
 | `HWIDOverride` | `string` | `""` | Optional custom hardware/subject identifier. When non-empty, the SDK sends this value instead of the generated HWID, and `HwidSource()` reports `override`. |
-| `AppVersion` | `string` | `""` | The version of your own app, for example `2.4.1`. Sent with `Login`, `ValidateLicense`, a renewal and `ActivateOffline`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Empty, nothing is sent. |
+| `AppVersion` | `string` | `""` | The version of your own app, for example `2.4.1`. Sent with `Login`, `ValidateLicense`, a renewal and `ActivateOffline`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Empty, nothing is sent. |
 
 ### Identity-based binding example (Telegram/Discord)
 
