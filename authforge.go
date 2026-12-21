@@ -330,6 +330,13 @@ type Config struct {
 	// (the default) the SDK refreshes or renews a session near or at its
 	// end; with DisableAutoRenew the session ends when this runs out.
 	SessionTTL time.Duration
+
+	// AppVersion is the version of your own app, for example "2.4.1". It is
+	// sent with Login, ValidateLicense, a renewal and ActivateOffline and
+	// recorded in the app's auth log; AuthForge decides nothing from it. Up
+	// to 64 characters: letters, digits, spaces and . _ + - ( ); the server
+	// ignores a value of another form. Left empty, nothing is sent.
+	AppVersion string
 }
 
 type LoginResult struct {
@@ -363,6 +370,8 @@ type Client struct {
 	// sessionTTLSeconds is the SDK-requested session TTL sent to /auth/validate.
 	// Zero means "let the server pick its default".
 	sessionTTLSeconds int
+	// appVersion is the app's own version (Config.AppVersion), "" for none.
+	appVersion string
 	// autoRenew keeps sessions alive past their TTL (Config.DisableAutoRenew).
 	autoRenew bool
 	// wallClock (Unix seconds) and monoClock (seconds on a clock that cannot
@@ -514,6 +523,7 @@ func New(cfg Config) (*Client, error) {
 		onFailure:          cfg.OnFailure,
 		onHeartbeatFailure: cfg.OnHeartbeatFailure,
 		sessionTTLSeconds:  sessionTTLSeconds,
+		appVersion:         strings.TrimSpace(cfg.AppVersion),
 		autoRenew:          !cfg.DisableAutoRenew,
 		httpClient: &http.Client{
 			Timeout: timeout,
@@ -616,6 +626,14 @@ func (c *Client) withAppSecret(body map[string]interface{}) map[string]interface
 		body["appSecret"] = c.appSecret
 	}
 	return body
+}
+
+// addAppVersion adds the appVersion field to a request body when the app gave
+// its version, and leaves the body as it is otherwise.
+func (c *Client) addAppVersion(body map[string]interface{}) {
+	if c.appVersion != "" {
+		body["appVersion"] = c.appVersion
+	}
 }
 
 func (c *Client) Login(licenseKey string) (*LoginResult, error) {
@@ -886,6 +904,7 @@ func (c *Client) validateOnce(licenseKey string, persistSession bool, invokeOnNe
 	if c.sessionTTLSeconds > 0 {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
+	c.addAppVersion(body)
 
 	response, err := c.postJSON("/auth/validate", body, invokeOnNetworkFailure)
 	if err != nil {
@@ -1210,6 +1229,7 @@ func (c *Client) renew(generation uint64) error {
 	if c.sessionTTLSeconds > 0 {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
+	c.addAppVersion(body)
 
 	response, err := c.postJSON(renewPath, body, false)
 	if err != nil {

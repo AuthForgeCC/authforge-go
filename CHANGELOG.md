@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`Config.AppVersion`**: the version of your own app, for example `2.4.1`. It is sent as `appVersion` with `Login`, `ValidateLicense`, a renewal and `ActivateOffline`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. An app that does not use it sends exactly what it sent before.
+
 ### Fixes
 
 - **`ErrorCode(err)` is `signature_mismatch` when `Login` or `ValidateLicense` got an answer with an invalid signature**, as documented. It was `""`, although the same code was reported for a signed answer that names another device or license and for a check-in. The error itself is unchanged: it is still `ErrSignatureMismatch`.

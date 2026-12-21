@@ -78,6 +78,7 @@ func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, e
 		"hwid":       c.hwid,
 		"nonce":      nonce,
 	})
+	c.addAppVersion(body)
 
 	// Same retry policy as Login; failures are returned, never sent to
 	// OnFailure, so a refused activation can't trigger an app's exit path.

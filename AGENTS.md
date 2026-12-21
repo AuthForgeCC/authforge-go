@@ -120,6 +120,7 @@ If the app requires its app secret, add `AppSecret: "YOUR_APP_SECRET"`. A new ap
 | `RequestTimeout` | `time.Duration` | no | `15s` | Per-request HTTP timeout |
 | `SessionTTL` | `time.Duration` | no | `0` (server default: 24h) | Session lifetime requested on `Login` and on renewal. Server clamps to `[1h, 7d]`; out-of-range values are silently clamped. Online check-ins refresh the token while preserving this lifetime. |
 | `HWIDOverride` | `string` | no | `""` | Optional custom HWID/subject string. When non-empty (for example `tg:123456789`), the SDK sends it instead of deriving the HWID from the OS machine id. Use it in containers without a unique `/etc/machine-id`, and on machines cloned from one image unless each clone gets its own machine id. `HwidSource()` reports `machine-id`, `legacy` or `override`. |
+| `AppVersion` | `string` | no | `""` | The version of your own app, for example `2.4.1`. Sent with `Login`, `ValidateLicense`, a renewal and `ActivateOffline`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Empty, nothing is sent. |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 

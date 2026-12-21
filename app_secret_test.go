@@ -224,6 +224,58 @@ func TestRequestBodiesWithAndWithoutAppSecret(t *testing.T) {
 	}
 }
 
+// The app's own version is in the bodies of Login, ValidateLicense, a renewal
+// and ActivateOffline, and in no other. Without one,
+// TestRequestBodiesWithAndWithoutAppSecret pins the bodies byte for byte.
+func TestRequestBodiesWithAppVersion(t *testing.T) {
+	for _, tc := range []struct{ version, field string }{
+		{"  2.4.1-beta.2+build.7 ", `"appVersion":"2.4.1-beta.2+build.7",`},
+		{"", ""},
+		{" \t ", ""},
+	} {
+		t.Run("version_"+tc.version, func(t *testing.T) {
+			pinNonce(t, secretTestNonce)
+			srv := newRenewServer(t)
+			h := newRenewHarness(t, srv, secretConfig(func(cfg *Config) {
+				cfg.AppVersion = tc.version
+				cfg.OnlineHeartbeat = true
+			}))
+			recorder := recordBodies(h.client)
+
+			if _, err := h.client.ValidateLicense("LICENSE-KEY"); err != nil {
+				t.Fatalf("ValidateLicense: %v", err)
+			}
+			srv.queue("/auth/selfban", renewReply{status: 200, body: `{"status":"ok"}`})
+			if _, err := h.client.SelfBan("LICENSE-KEY", "", true, true, false); err != nil {
+				t.Fatalf("SelfBan before a session: %v", err)
+			}
+			srv.queue("/auth/offline/activate", renewReply{status: 403, body: failedBody("offline_activation_disabled")})
+			if err := h.client.ActivateOffline("LICENSE-KEY", ""); !errors.Is(err, ErrOfflineActivationDisabled) {
+				t.Fatalf("ActivateOffline: %v, want the server's refusal", err)
+			}
+			h.login(t)
+			srv.queue("/auth/heartbeat", renewReply{status: 401, body: failedBody("session_expired")})
+			if !h.tick() {
+				t.Fatal("the renewal ended background checks")
+			}
+			h.expectLive(t, "token.renew")
+
+			session := `{"appId":"app",` + tc.field + `"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"}`
+			want := []sentBody{
+				{"/auth/validate", session},
+				{"/auth/selfban", `{"appId":"app","blacklistHwid":true,"blacklistIp":false,"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `","revokeLicense":false}`},
+				{"/auth/offline/activate", session},
+				{"/auth/validate", session},
+				{"/auth/heartbeat", `{"appId":"app","hwid":"device-1","nonce":"` + secretTestNonce + `","sessionToken":"token.validate"}`},
+				{"/auth/renew", session},
+			}
+			if got := recorder.all(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("requests:\n got %v\nwant %v", got, want)
+			}
+		})
+	}
+}
+
 // A check-in carries the session token and never the app secret, whether or
 // not the client has one.
 func TestCheckInNeverCarriesAppSecret(t *testing.T) {
