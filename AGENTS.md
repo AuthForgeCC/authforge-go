@@ -245,7 +245,7 @@ OnHeartbeatFailure: func(err *authforge.Error) {
 },
 ```
 
-It arrives at the next `Login`, refresh or renewal in the default mode (at most one session lifetime later), and within one `HeartbeatInterval` with `OnlineHeartbeat: true`. An offline file never learns of it. `Login`, `ValidateLicense` and `ActivateOffline` return it as an `*authforge.Error` with the same field (`errors.As`, or `errors.Is(err, authforge.ErrKillSwitch)`).
+It arrives at the next `Login`, refresh or renewal in the default mode (at most one session lifetime later), and within one `HeartbeatInterval` with `OnlineHeartbeat: true`. An offline file never learns of it. `Login`, `ValidateLicense` and `ActivateOffline` return it as an `*authforge.Error` with the same field (`errors.As`, or `errors.Is(err, authforge.ErrKillSwitch)`). A refused `Login` starts no session and does not end one the client still holds: that one ends at its own next check-in or renewal, when that is refused too, or with `Logout()`.
 
 ### Graceful shutdown
 

@@ -25,8 +25,10 @@ import (
 // A reply with signed is the payload that function returns for the request,
 // signed by the server's key, beside the unsigned members it returns. For
 // such a reply status is the HTTP status (zero means 200), edit changes the
-// payload before it is signed, key signs it in place of the server's key,
-// and outer changes the answer after the payload and the signature are in it.
+// payload before it is signed, rewrite changes the payload's JSON text
+// before it is encoded and signed (for JSON that Go's own writer never
+// produces), key signs it in place of the server's key, and outer changes
+// the answer after the payload and the signature are in it.
 type renewReply struct {
 	status int
 	body   string
@@ -35,6 +37,8 @@ type renewReply struct {
 	signed func(request map[string]interface{}) (payload, unsigned map[string]interface{})
 	key    ed25519.PrivateKey
 	outer  func(answer map[string]interface{})
+	// rewrite is described above.
+	rewrite func(payloadJSON string) string
 }
 
 // renewServer answers /auth/validate, /auth/heartbeat and /auth/renew with
@@ -90,6 +94,9 @@ func newRenewServer(t *testing.T) *renewServer {
 				signingKey = reply.key
 			}
 			encoded, _ := json.Marshal(payload)
+			if reply.rewrite != nil {
+				encoded = []byte(reply.rewrite(string(encoded)))
+			}
 			payloadB64 := base64.StdEncoding.EncodeToString(encoded)
 			answer["payload"] = payloadB64
 			answer["signature"] = base64.StdEncoding.EncodeToString(ed25519.Sign(signingKey, []byte(payloadB64)))

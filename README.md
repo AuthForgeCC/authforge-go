@@ -423,7 +423,9 @@ client, err := authforge.New(authforge.Config{
 })
 ```
 
-Both codes are definitive (`err.IsFatal()`): the session is cleared before the callback runs, and `IsAuthenticated()` is `false`. **The SDK does not close your app**, as with every other failure: the Go SDK has no call that ends the process. `Login`, `ValidateLicense` and `ActivateOffline` return the failure as an `*authforge.Error` with the same `Code` and `KillSwitchMessage` (read it with `errors.As`); `authforge.ErrorCode(err)` and `errors.Is(err, authforge.ErrKillSwitch)` / `errors.Is(err, authforge.ErrSignedOut)` work as for every other code. `err.Error()` is `authforge: kill_switch`, followed by your text when there is one (`authforge: kill_switch: <your text>`), and that string is what `OnFailure` receives.
+Both codes are definitive (`err.IsFatal()`). When a check-in or a renewal gets one, the session is cleared before the callback runs, and `IsAuthenticated()` is `false`. A `Login` that gets one starts no session and returns the error; if the same client still holds an earlier session, the refused `Login` leaves that session as it is: it ends at its own next check-in or renewal, when that is refused too (call `Logout()` to end it at once). **The SDK does not close your app**, as with every other failure: the Go SDK has no call that ends the process. `Login`, `ValidateLicense` and `ActivateOffline` return the failure as an `*authforge.Error` with the same `Code` and `KillSwitchMessage` (read it with `errors.As`); `authforge.ErrorCode(err)` and `errors.Is(err, authforge.ErrKillSwitch)` / `errors.Is(err, authforge.ErrSignedOut)` work as for every other code. `err.Error()` is `authforge: kill_switch`, followed by your text when there is one (`authforge: kill_switch: <your text>`), and that string is what `OnFailure` receives.
+
+`KillSwitchMessage` is plain text: show it as text, never as HTML or Markdown. A message that holds half a surrogate pair (an emoji cut in two) is still reported as `kill_switch`, and `KillSwitchMessage` has U+FFFD (the replacement character) in place of the half.
 
 **When it arrives:**
 

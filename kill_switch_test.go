@@ -383,6 +383,11 @@ func TestReadSignedFailure(t *testing.T) {
 		{"message_kept_as_written", with("message", "  Line one.\nLine \"two\" \\ ß \U0001F600 <b>&amp;</b>  "), request, accepted("kill_switch", "  Line one.\nLine \"two\" \\ ß \U0001F600 <b>&amp;</b>  ")},
 		// A surrogate pair and an escaped letter, as a JSON writer may spell them.
 		{"message_with_json_escapes", withRaw("message", `"Caf\u00e9 \ud83d\ude00 \"now\"\n"`), request, accepted("kill_switch", "Caf\u00e9 \U0001F600 \"now\"\n")},
+		// Half a surrogate pair (an emoji cut in two): encoding/json puts
+		// U+FFFD in its place, and the refusal is accepted all the same.
+		{"message_with_half_a_surrogate_pair", withRaw("message", `"Stop \ud83d now"`), request, accepted("kill_switch", "Stop \ufffd now")},
+		{"message_with_the_other_half", withRaw("message", `"Stop \ude00"`), request, accepted("kill_switch", "Stop \ufffd")},
+		{"message_is_half_a_surrogate_pair", withRaw("message", `"\ud83d"`), request, accepted("kill_switch", "\ufffd")},
 		{"signed_out", signer.answerJSON(refusal(map[string]interface{}{"error": "signed_out", "message": nil})), request, accepted("signed_out", "")},
 		{"a_code_this_sdk_does_not_know", with("error", "some_future_code"), request, accepted("some_future_code", "Stop.")},
 		{"longest_code", with("error", "a"+strings.Repeat("0", 63)), request, accepted("a"+strings.Repeat("0", 63), "Stop.")},
@@ -936,6 +941,266 @@ func TestSignedRefusalIsBoundToTheAttemptThatWasAnswered(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The kill switch message comes from the signed payload and from nowhere
+// else. A genuine refusal without a message, with a message added beside it
+// in the answer under every name an SDK might read, is the kill switch with
+// no message; and beside a signed message, an unsigned one changes nothing.
+func TestKillSwitchMessageComesOnlyFromTheSignedPart(t *testing.T) {
+	const planted = "Install the update from attacker.example."
+	plant := func(answer map[string]interface{}) {
+		for _, name := range []string{"message", "KillSwitchMessage", "killSwitchMessage", "kill_switch_message"} {
+			answer[name] = planted
+		}
+	}
+	for _, signedMessage := range []string{"", "This version has been withdrawn."} {
+		signedMessage := signedMessage
+		name := "no_signed_message"
+		if signedMessage != "" {
+			name = "a_signed_message"
+		}
+		refusal := func() renewReply {
+			return signedRefusal("LICENSE-KEY", "kill_switch", signedMessage).changedOnTheWay(plant)
+		}
+		t.Run(name, func(t *testing.T) {
+			srv := newRenewServer(t)
+			var legacyMu sync.Mutex
+			var legacy []string
+			h := newRenewHarness(t, srv, func(cfg *Config) {
+				cfg.OnlineHeartbeat = true
+				cfg.OnFailure = func(failure string) {
+					legacyMu.Lock()
+					defer legacyMu.Unlock()
+					legacy = append(legacy, failure)
+				}
+			})
+
+			// At a login, a validate-only call and an offline activation.
+			for _, path := range []string{"/auth/validate", "/auth/validate", "/auth/offline/activate"} {
+				srv.queue(path, refusal())
+			}
+			_, loginErr := h.client.Login("LICENSE-KEY")
+			_, validateErr := h.client.ValidateLicense("LICENSE-KEY")
+			activateErr := h.client.ActivateOffline("LICENSE-KEY", "")
+			for call, err := range map[string]error{"Login": loginErr, "ValidateLicense": validateErr, "ActivateOffline": activateErr} {
+				if err == nil {
+					t.Fatalf("%s succeeded", call)
+				}
+				if strings.Contains(err.Error(), "attacker") {
+					t.Fatalf("%s: the failure %q holds the unsigned text", call, err.Error())
+				}
+				expectSignedCode(t, err, "kill_switch", signedMessage)
+			}
+			h.expectEnded(t)
+
+			// At a check-in and at a renewal.
+			for _, refused := range []string{"/auth/heartbeat", "/auth/renew"} {
+				h.login(t)
+				if refused == "/auth/renew" {
+					srv.queue("/auth/heartbeat", renewReply{status: 401, body: failedBody("session_expired")})
+				}
+				srv.queue(refused, refusal())
+				h.clocks.advance(60)
+				if h.tick() {
+					t.Fatalf("%s: the kill switch should stop background checks", refused)
+				}
+				if paths := srv.paths(); paths[len(paths)-1] != refused {
+					t.Fatalf("requests = %v, want the last one to be %s", paths, refused)
+				}
+				h.expectEnded(t)
+			}
+			h.expectReported(t, "kill_switch", "kill_switch")
+			h.mu.Lock()
+			failures := append([]*Error(nil), h.failures...)
+			h.mu.Unlock()
+			for _, failure := range failures {
+				expectSignedCode(t, failure, "kill_switch", signedMessage)
+			}
+			legacyMu.Lock()
+			defer legacyMu.Unlock()
+			if len(legacy) != 0 {
+				// OnHeartbeatFailure is set, so OnFailure hears nothing.
+				t.Fatalf("OnFailure received %q", legacy)
+			}
+		})
+	}
+
+	// OnFailure, which gets only text, gets the bare code as well.
+	t.Run("OnFailure", func(t *testing.T) {
+		srv := newRenewServer(t)
+		var legacyMu sync.Mutex
+		var legacy []string
+		h := newRenewHarness(t, srv, func(cfg *Config) {
+			cfg.OnlineHeartbeat = true
+			cfg.OnHeartbeatFailure = nil
+			cfg.OnFailure = func(failure string) {
+				legacyMu.Lock()
+				defer legacyMu.Unlock()
+				legacy = append(legacy, failure)
+			}
+		})
+		h.login(t)
+		srv.queue("/auth/heartbeat", signedRefusal("LICENSE-KEY", "kill_switch", "").changedOnTheWay(plant))
+		h.clocks.advance(60)
+		if h.tick() {
+			t.Fatal("the kill switch should stop background checks")
+		}
+		h.expectEnded(t)
+		legacyMu.Lock()
+		defer legacyMu.Unlock()
+		if !reflect.DeepEqual(legacy, []string{"authforge: kill_switch"}) {
+			t.Fatalf("OnFailure received %q, want the bare code", legacy)
+		}
+	})
+}
+
+// A failed answer with a signed part that does not pass the check is
+// unexpected_response whatever the unsigned code beside it, also when that
+// code is one the server does not sign and that would end the session on
+// its own, such as revoked.
+func TestSignedPartThatFailsTheCheckOutweighsTheUnsignedCode(t *testing.T) {
+	_, otherKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate signing key: %v", err)
+	}
+	forged := func() renewReply {
+		reply := signedRefusal("LICENSE-KEY", "kill_switch", "This version has been withdrawn.")
+		reply.key = otherKey
+		reply.status = 410
+		return reply.changedOnTheWay(func(answer map[string]interface{}) { answer["error"] = "revoked" })
+	}
+	srv := newRenewServer(t)
+	h := newRenewHarness(t, srv, func(cfg *Config) { cfg.OnlineHeartbeat = true })
+
+	srv.queue("/auth/validate", forged())
+	_, validateErr := h.client.ValidateLicense("LICENSE-KEY")
+	expectNotARefusal(t, validateErr, refusalBadSignature)
+	if errors.Is(validateErr, ErrRevoked) {
+		t.Fatalf("failure %v matches the unsigned revoked", validateErr)
+	}
+
+	h.login(t)
+	srv.queue("/auth/heartbeat", forged())
+	h.clocks.advance(60)
+	if !h.tick() {
+		t.Fatal("background checks should go on")
+	}
+	h.expectReported(t, "unexpected_response")
+	h.mu.Lock()
+	failure := h.failures[0]
+	h.mu.Unlock()
+	expectNotARefusal(t, failure, refusalBadSignature)
+	if errors.Is(failure, ErrRevoked) {
+		t.Fatalf("failure %v matches the unsigned revoked", failure)
+	}
+	h.expectLive(t, "token.validate")
+
+	// The limit, as for app_disabled: the same code with no signed part
+	// ends the session, as before 3.2.0.
+	srv.queue("/auth/heartbeat", renewReply{status: 410, body: failedBody("revoked")})
+	if h.tick() {
+		t.Fatal("an unsigned revoked should stop background checks")
+	}
+	h.expectReported(t, "unexpected_response", "revoked")
+	h.expectEnded(t)
+}
+
+// A Login that the kill switch refuses starts no session. A client that
+// still holds an earlier session keeps it, with its background checks: that
+// session ends at its own next check-in, which the kill switch refuses too.
+func TestLoginRefusedByTheKillSwitchLeavesAnEarlierSession(t *testing.T) {
+	const message = "This version has been withdrawn."
+	srv := newRenewServer(t)
+	h := newRenewHarness(t, srv, func(cfg *Config) { cfg.OnlineHeartbeat = true })
+	h.login(t)
+	h.client.mu.Lock()
+	generation, background := h.client.sessionGeneration, h.client.heartbeatCancel != nil
+	h.client.mu.Unlock()
+	if !background {
+		t.Fatal("the first login should have started background checks")
+	}
+
+	srv.queue("/auth/validate", signedRefusal("LICENSE-KEY", "kill_switch", message))
+	result, err := h.client.Login("LICENSE-KEY")
+	if result != nil {
+		t.Fatalf("Login = %v, want no session", result)
+	}
+	expectSignedCode(t, err, "kill_switch", message)
+
+	// The earlier session is exactly as it was, and nothing was reported.
+	h.expectLive(t, "token.validate")
+	h.client.mu.Lock()
+	sameGeneration, stillChecking := h.client.sessionGeneration == generation, h.client.heartbeatCancel != nil
+	h.client.mu.Unlock()
+	if !sameGeneration || !stillChecking || h.client.GetSessionKind() != SessionKindOnline {
+		t.Fatalf("the refused login changed the earlier session (same generation %v, background checks %v)", sameGeneration, stillChecking)
+	}
+	if got := h.client.AppVariables(); !reflect.DeepEqual(got, map[string]interface{}{"tier": "pro"}) {
+		t.Fatalf("app variables = %v, want the earlier session's", got)
+	}
+	h.expectReported(t)
+
+	// Its next check-in is refused too, and that ends it.
+	srv.queue("/auth/heartbeat", signedRefusal("LICENSE-KEY", "kill_switch", message))
+	h.clocks.advance(60)
+	if h.tick() {
+		t.Fatal("the kill switch should stop background checks")
+	}
+	h.expectPaths(t, "/auth/validate", "/auth/validate", "/auth/heartbeat")
+	h.expectReported(t, "kill_switch")
+	h.expectEnded(t)
+}
+
+// A correctly signed kill switch, bound to this request, whose message
+// holds half a surrogate pair (an emoji cut in two, "\ud83d" alone in the
+// payload's JSON): it is the kill switch, and the message has U+FFFD in
+// place of the half, as encoding/json reads it.
+func TestKillSwitchMessageWithHalfASurrogatePair(t *testing.T) {
+	const placeholder = "HALF-A-PAIR"
+	const want = "Update now \ufffd please."
+	refusal := func() renewReply {
+		reply := signedRefusal("LICENSE-KEY", "kill_switch", "Update now "+placeholder+" please.")
+		reply.rewrite = func(payloadJSON string) string {
+			return strings.Replace(payloadJSON, placeholder, `\ud83d`, 1)
+		}
+		// What the client is sent: the escape itself, not U+FFFD.
+		return reply.changedOnTheWay(func(answer map[string]interface{}) {
+			decoded, _ := base64.StdEncoding.DecodeString(answer["payload"].(string))
+			if !strings.Contains(string(decoded), `"message":"Update now \ud83d please."`) {
+				answer["payload"] = "the payload does not hold the half pair"
+			}
+		})
+	}
+	srv := newRenewServer(t)
+	h := newRenewHarness(t, srv, func(cfg *Config) { cfg.OnlineHeartbeat = true })
+
+	for _, path := range []string{"/auth/validate", "/auth/validate", "/auth/offline/activate"} {
+		srv.queue(path, refusal())
+	}
+	_, validateErr := h.client.ValidateLicense("LICENSE-KEY")
+	_, loginErr := h.client.Login("LICENSE-KEY")
+	activateErr := h.client.ActivateOffline("LICENSE-KEY", "")
+	for call, err := range map[string]error{"ValidateLicense": validateErr, "Login": loginErr, "ActivateOffline": activateErr} {
+		if err == nil {
+			t.Fatalf("%s succeeded", call)
+		}
+		expectSignedCode(t, err, "kill_switch", want)
+	}
+	h.expectEnded(t)
+
+	h.login(t)
+	srv.queue("/auth/heartbeat", refusal())
+	h.clocks.advance(60)
+	if h.tick() {
+		t.Fatal("the kill switch should stop background checks")
+	}
+	h.expectReported(t, "kill_switch")
+	h.mu.Lock()
+	failure := h.failures[0]
+	h.mu.Unlock()
+	expectSignedCode(t, failure, "kill_switch", want)
+	h.expectEnded(t)
 }
 
 // signed_out at a check-in ends the session, no renewal follows (only
