@@ -269,15 +269,16 @@ func (s *scenarioServer) successLocked(response scenarioResponse, body map[strin
 // scenarioRefusal is the signed payload of a refusal, with its members in
 // the order the conventions give.
 type scenarioRefusal struct {
-	Status     string      `json:"status"`
-	Error      string      `json:"error"`
-	Message    *string     `json:"message,omitempty"`
-	AppID      string      `json:"appId"`
-	LicenseKey string      `json:"licenseKey"`
-	Hwid       interface{} `json:"hwid"`
-	Nonce      interface{} `json:"nonce"`
-	Timestamp  string      `json:"timestamp"`
-	RequestID  string      `json:"requestId"`
+	Status       string      `json:"status"`
+	Error        string      `json:"error"`
+	SessionToken string      `json:"sessionToken"`
+	Message      *string     `json:"message,omitempty"`
+	AppID        string      `json:"appId"`
+	LicenseKey   string      `json:"licenseKey"`
+	Hwid         interface{} `json:"hwid"`
+	Nonce        interface{} `json:"nonce"`
+	Timestamp    string      `json:"timestamp"`
+	RequestID    string      `json:"requestId"`
 }
 
 // encode returns the payload string: base64 of the JSON, written without
