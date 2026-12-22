@@ -53,6 +53,8 @@ type offlineActivation struct {
 // their code: offline_activation_disabled, offline_activation_requires_perpetual,
 // offline_activation_requires_seats, offline_activation_limit_reached (tell the
 // user to contact the vendor), hwid_mismatch (no free seat), invalid_key, ...
+// While the app's kill switch is on the code is kill_switch (ErrKillSwitch),
+// with the owner's text in Error.KillSwitchMessage.
 // A file that fails local verification is offline_file_rejected with the
 // verifier's reason in the message. On failure nothing is written, an existing
 // file at path is left untouched, the client is not authenticated and
@@ -90,11 +92,12 @@ func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, e
 		return nil, err
 	}
 	if !isSuccessStatus(response["status"]) {
-		serverError := extractServerError(response)
-		if serverError == "" {
-			serverError = "unknown_error"
-		}
-		return nil, mapServerError(serverError)
+		// A refusal the server signed (the kill switch) is read as for Login.
+		return nil, c.failureFrom(response, refusedRequest{
+			licenseKey: trimmedLicense,
+			hwid:       c.hwid,
+			nonce:      sentNonce(body, nonce),
+		})
 	}
 
 	// The file is written byte-for-byte, so take the raw string (no trimming).

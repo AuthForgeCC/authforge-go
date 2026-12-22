@@ -23,13 +23,18 @@ import (
 // answer is a signed session (changed by edit, when set); otherwise status
 // and body are sent as they are. A reply with hold waits until it is closed.
 // A reply with signed is the payload that function returns for the request,
-// signed by the server's key, beside the unsigned members it returns.
+// signed by the server's key, beside the unsigned members it returns. For
+// such a reply status is the HTTP status (zero means 200), edit changes the
+// payload before it is signed, key signs it in place of the server's key,
+// and outer changes the answer after the payload and the signature are in it.
 type renewReply struct {
 	status int
 	body   string
 	edit   func(payload map[string]interface{})
 	hold   chan struct{}
 	signed func(request map[string]interface{}) (payload, unsigned map[string]interface{})
+	key    ed25519.PrivateKey
+	outer  func(answer map[string]interface{})
 }
 
 // renewServer answers /auth/validate, /auth/heartbeat and /auth/renew with
@@ -77,10 +82,23 @@ func newRenewServer(t *testing.T) *renewServer {
 		w.Header().Set("Content-Type", "application/json")
 		if reply.signed != nil {
 			payload, answer := reply.signed(body)
+			if reply.edit != nil {
+				reply.edit(payload)
+			}
+			signingKey := privateKey
+			if reply.key != nil {
+				signingKey = reply.key
+			}
 			encoded, _ := json.Marshal(payload)
 			payloadB64 := base64.StdEncoding.EncodeToString(encoded)
 			answer["payload"] = payloadB64
-			answer["signature"] = base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, []byte(payloadB64)))
+			answer["signature"] = base64.StdEncoding.EncodeToString(ed25519.Sign(signingKey, []byte(payloadB64)))
+			if reply.outer != nil {
+				reply.outer(answer)
+			}
+			if reply.status != 0 {
+				w.WriteHeader(reply.status)
+			}
 			_ = json.NewEncoder(w).Encode(answer)
 			return
 		}
@@ -658,15 +676,19 @@ func TestDefaultModeRenewsLapsedSession(t *testing.T) {
 				keys = append(keys, key)
 			}
 			sort.Strings(keys)
-			want := []string{"appId", "appSecret", "hwid", "licenseKey", "nonce"}
+			want := []string{"appId", "appSecret", "hwid", "licenseKey", "nonce", "sessionToken"}
 			if ttl > 0 {
-				want = []string{"appId", "appSecret", "hwid", "licenseKey", "nonce", "ttlSeconds"}
+				want = []string{"appId", "appSecret", "hwid", "licenseKey", "nonce", "sessionToken", "ttlSeconds"}
 				if body["ttlSeconds"] != float64(7200) {
 					t.Fatalf("ttlSeconds = %v, want 7200", body["ttlSeconds"])
 				}
 			}
 			if !reflect.DeepEqual(keys, want) {
 				t.Fatalf("renew request fields = %v, want %v", keys, want)
+			}
+			// The session being renewed, although its lifetime has run out.
+			if body["sessionToken"] != "token.validate" {
+				t.Fatalf("renew sent the session token %v, want the lapsed session's", body["sessionToken"])
 			}
 			if body["appId"] != "app" || body["appSecret"] != "secret" || body["licenseKey"] != "LICENSE-KEY" || body["hwid"] != h.client.HWID() {
 				t.Fatalf("renew request = %v", body)

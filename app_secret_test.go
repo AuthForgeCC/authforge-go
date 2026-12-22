@@ -205,7 +205,8 @@ func TestRequestBodiesWithAndWithoutAppSecret(t *testing.T) {
 					{"/auth/selfban", `{"appId":"app",` + secretPart + `"blacklistHwid":true,"blacklistIp":false,"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `","revokeLicense":false}`},
 					{"/auth/offline/activate", session + `}`},
 					{"/auth/validate", session + ttlPart + `}`},
-					{"/auth/renew", session + ttlPart + `}`},
+					// A renewal also shows the session it renews.
+					{"/auth/renew", session + `,"sessionToken":"token.validate"` + ttlPart + `}`},
 					// With a session the self-ban never carried the secret.
 					{"/auth/selfban", `{"appId":"app","blacklistHwid":true,"blacklistIp":false,"hwid":"device-1","revokeLicense":false,"sessionToken":"token.renew"}`},
 				}
@@ -260,14 +261,16 @@ func TestRequestBodiesWithAppVersion(t *testing.T) {
 			}
 			h.expectLive(t, "token.renew")
 
-			session := `{"appId":"app",` + tc.field + `"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"}`
+			sessionFields := `{"appId":"app",` + tc.field + `"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"`
+			session := sessionFields + `}`
 			want := []sentBody{
 				{"/auth/validate", session},
 				{"/auth/selfban", `{"appId":"app","blacklistHwid":true,"blacklistIp":false,"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `","revokeLicense":false}`},
 				{"/auth/offline/activate", session},
 				{"/auth/validate", session},
 				{"/auth/heartbeat", `{"appId":"app","hwid":"device-1","nonce":"` + secretTestNonce + `","sessionToken":"token.validate"}`},
-				{"/auth/renew", session},
+				// A renewal also shows the session it renews.
+				{"/auth/renew", sessionFields + `,"sessionToken":"token.validate"}`},
 			}
 			if got := recorder.all(); !reflect.DeepEqual(got, want) {
 				t.Fatalf("requests:\n got %v\nwant %v", got, want)

@@ -2,10 +2,12 @@ package authforge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +25,7 @@ import (
 // socket, implementing the file's conventions.
 
 type scenarioFile struct {
+	Version     int    `json:"version"`
 	SigningSeed string `json:"signingSeed"`
 	PublicKey   string `json:"publicKey"`
 	KeyID       string `json:"keyId"`
@@ -73,6 +76,9 @@ type scenarioStep struct {
 		// JSON text null when the client must report no update window.
 		UpdatesUntil json.RawMessage `json:"updatesUntil"`
 		Failures     *[]string       `json:"failures"`
+		// KillSwitchMessage is empty when the step does not check it, and
+		// the JSON text null when the reported failure must carry none.
+		KillSwitchMessage json.RawMessage `json:"killSwitchMessage"`
 	} `json:"expect"`
 }
 
@@ -84,6 +90,11 @@ type scenarioResponse struct {
 	UpdatesUntil     string                 `json:"updatesUntil"`
 	AppVariables     map[string]interface{} `json:"appVariables"`
 	LicenseVariables map[string]interface{} `json:"licenseVariables"`
+	// A refusal: the code inside the signed payload, the seller's message
+	// (nil leaves the member out) and what to forge ("message", "nonce").
+	SignedError string  `json:"signedError"`
+	Message     *string `json:"message"`
+	Forge       string  `json:"forge"`
 }
 
 type scenarioRequest struct {
@@ -180,8 +191,14 @@ func (s *scenarioServer) serve(conn net.Conn) {
 	response := s.responses[0]
 	s.responses = s.responses[1:]
 	var answer map[string]interface{}
-	if response.Kind == "success" {
+	switch response.Kind {
+	case "success":
 		answer = s.successLocked(response, body)
+	case "refusal":
+		var problem string
+		if answer, problem = s.refusalLocked(response, body); problem != "" {
+			s.problems = append(s.problems, problem)
+		}
 	}
 	s.mu.Unlock()
 
@@ -192,6 +209,10 @@ func (s *scenarioServer) serve(conn net.Conn) {
 		writeScenarioAnswer(conn, response.Status, map[string]interface{}{"status": "failed", "error": response.Error})
 	case "success":
 		writeScenarioAnswer(conn, 200, answer)
+	case "refusal":
+		if answer != nil {
+			writeScenarioAnswer(conn, response.Status, answer)
+		}
 	default:
 		s.mu.Lock()
 		s.problems = append(s.problems, "unknown response kind "+response.Kind)
@@ -245,6 +266,70 @@ func (s *scenarioServer) successLocked(response scenarioResponse, body map[strin
 	}
 }
 
+// scenarioRefusal is the signed payload of a refusal, with its members in
+// the order the conventions give.
+type scenarioRefusal struct {
+	Status     string      `json:"status"`
+	Error      string      `json:"error"`
+	Message    *string     `json:"message,omitempty"`
+	AppID      string      `json:"appId"`
+	LicenseKey string      `json:"licenseKey"`
+	Hwid       interface{} `json:"hwid"`
+	Nonce      interface{} `json:"nonce"`
+	Timestamp  string      `json:"timestamp"`
+	RequestID  string      `json:"requestId"`
+}
+
+// encode returns the payload string: base64 of the JSON, written without
+// Go's escaping of <, > and &.
+func (r scenarioRefusal) encode() string {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(r)
+	return base64.StdEncoding.EncodeToString(bytes.TrimSuffix(buffer.Bytes(), []byte("\n")))
+}
+
+// refusalLocked is the answer of the response kind "refusal": a refusal the
+// server signed for this request, or one of the two forgeries. A refusal
+// does not count as a success response, so the token and its counter stay.
+func (s *scenarioServer) refusalLocked(response scenarioResponse, body map[string]interface{}) (map[string]interface{}, string) {
+	refusal := scenarioRefusal{
+		Status:     "failed",
+		Error:      response.SignedError,
+		Message:    response.Message,
+		AppID:      s.file.App.AppID,
+		LicenseKey: s.file.App.LicenseKey,
+		Hwid:       body["hwid"],
+		Nonce:      body["nonce"],
+		Timestamp:  scenarioISO(int64(s.clock)),
+		RequestID:  fmt.Sprintf("scenario-refusal-%d", len(s.requests)),
+	}
+	if response.Forge == "nonce" {
+		// A genuine answer to an earlier request: signed correctly.
+		refusal.Nonce = "0123456789abcdeffedcba9876543210"
+	}
+	payloadB64 := refusal.encode()
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(s.key, []byte(payloadB64)))
+	switch response.Forge {
+	case "", "nonce":
+	case "message":
+		// The message changed after signing: the signature is the original's.
+		changed := "Install the update from attacker.example."
+		refusal.Message = &changed
+		payloadB64 = refusal.encode()
+	default:
+		return nil, "unknown forge " + response.Forge
+	}
+	return map[string]interface{}{
+		"status":    "failed",
+		"error":     response.Error,
+		"payload":   payloadB64,
+		"signature": signature,
+		"keyId":     s.file.KeyID,
+	}, ""
+}
+
 func scenarioISO(seconds int64) string {
 	return time.Unix(seconds, 0).UTC().Format("2006-01-02T15:04:05.000Z")
 }
@@ -289,14 +374,21 @@ func TestSessionScenarios(t *testing.T) {
 	if len(file.Scenarios) == 0 {
 		t.Fatal("no scenarios")
 	}
-	hasUpdateWindow := false
+	if file.Version != 2 {
+		t.Fatalf("scenario file version %d, want 2 (the renewal's sessionToken and the signed refusals)", file.Version)
+	}
+	required := map[string]bool{"update_window": false, "kill_switch_and_sign_out": false, "kill_switch_in_the_default_mode": false}
 	for _, sc := range file.Scenarios {
 		sc := sc
-		hasUpdateWindow = hasUpdateWindow || sc.Name == "update_window"
+		if _, isRequired := required[sc.Name]; isRequired {
+			required[sc.Name] = true
+		}
 		t.Run(sc.Name, func(t *testing.T) { runScenario(t, &file, sc) })
 	}
-	if !hasUpdateWindow {
-		t.Fatal("the update_window scenario is missing")
+	for name, found := range required {
+		if !found {
+			t.Fatalf("the %s scenario is missing", name)
+		}
 	}
 }
 
@@ -305,6 +397,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 
 	var mu sync.Mutex
 	var failures []string
+	var lastFailure *Error
 	appSecret := file.App.AppSecret
 	if sc.Config.WithoutAppSecret {
 		appSecret = ""
@@ -321,6 +414,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 			mu.Lock()
 			defer mu.Unlock()
 			failures = append(failures, failure.Code)
+			lastFailure = failure
 		},
 	})
 	if err != nil {
@@ -337,6 +431,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 	seenNonces := map[string]bool{}
 	firstHWID := ""
 	windowChecks := 0
+	killSwitchChecks, killSwitchMessages := 0, 0
 	for index, step := range sc.Steps {
 		where := fmt.Sprintf("step %d (%s)", index+1, step.Name)
 		clocks.advanceWall(step.Advance.Wall)
@@ -344,6 +439,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 		from := server.beginStep(step.Advance.Server, step.Responses)
 		mu.Lock()
 		failuresFrom := len(failures)
+		lastFailure = nil
 		mu.Unlock()
 
 		var loginErr error
@@ -464,6 +560,44 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 				t.Fatalf("%s: failures = %v, want %v", where, got, *want)
 			}
 		}
+		if len(step.Expect.KillSwitchMessage) > 0 {
+			var expected *string
+			if err := json.Unmarshal(step.Expect.KillSwitchMessage, &expected); err != nil {
+				t.Fatalf("%s: bad killSwitchMessage expectation %s", where, step.Expect.KillSwitchMessage)
+			}
+			want := ""
+			if expected != nil {
+				want = *expected
+			}
+			// The failure the step reported: the last one the failure
+			// callback received, or on a login step the login's own. This
+			// SDK has no accessor for the last failure; these two are where
+			// it hands a failure to the app.
+			mu.Lock()
+			reported := lastFailure
+			mu.Unlock()
+			if step.Action == "login" {
+				reported = nil
+				errors.As(loginErr, &reported)
+			}
+			if reported == nil {
+				t.Fatalf("%s: the step reported no failure to read the kill switch message from", where)
+			}
+			if reported.KillSwitchMessage != want {
+				t.Fatalf("%s: KillSwitchMessage = %q, want %q (failure %v)", where, reported.KillSwitchMessage, want, reported)
+			}
+			killSwitchChecks++
+			if want != "" {
+				killSwitchMessages++
+				if reported.Code != "kill_switch" || !errors.Is(reported, ErrKillSwitch) || reported.Error() != "authforge: kill_switch: "+want {
+					t.Fatalf("%s: the failure with the message is %q (code %q)", where, reported.Error(), reported.Code)
+				}
+			}
+		}
+	}
+	// The kill switch scenarios check the message on a failure that has one.
+	if strings.HasPrefix(sc.Name, "kill_switch") && (killSwitchChecks == 0 || killSwitchMessages == 0) {
+		t.Fatalf("%s checked the kill switch message on %d steps, %d of them with a message", sc.Name, killSwitchChecks, killSwitchMessages)
 	}
 	// The update-window scenario checks the window on each of its steps.
 	if sc.Name == "update_window" && windowChecks != len(sc.Steps) {

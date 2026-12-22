@@ -11,7 +11,8 @@ import (
 // killSwitchRefusal is the kill switch's signed refusal to a request, as the
 // server writes it (public-auth/signed-failure.ts). unsigned replaces
 // unsigned members of the answer, as someone between the app and the server
-// can; a nil value drops one.
+// can; a nil value drops one. The answer has HTTP status 200 unless the
+// reply is given another (signedRefusal gives it the real server's).
 func killSwitchRefusal(licenseKey string, unsigned map[string]interface{}) renewReply {
 	return renewReply{signed: func(request map[string]interface{}) (map[string]interface{}, map[string]interface{}) {
 		payload := map[string]interface{}{
@@ -35,6 +36,53 @@ func killSwitchRefusal(licenseKey string, unsigned map[string]interface{}) renew
 		}
 		return payload, answer
 	}}
+}
+
+// signedRefusal is a signed refusal as the real server answers it: the code
+// signedError inside the payload, the unsigned code and the HTTP status that
+// go with it (session_expired and 401 for signed_out, app_disabled and 403
+// otherwise), and message as the seller's text ("" leaves the member out).
+func signedRefusal(licenseKey, signedError, message string) renewReply {
+	unsignedError, status := "app_disabled", 403
+	if signedError == "signed_out" {
+		unsignedError, status = "session_expired", 401
+	}
+	reply := killSwitchRefusal(licenseKey, map[string]interface{}{"error": unsignedError})
+	reply.status = status
+	return reply.editing(func(payload map[string]interface{}) {
+		payload["error"] = signedError
+		if message == "" {
+			delete(payload, "message")
+		} else {
+			payload["message"] = message
+		}
+	})
+}
+
+// editing returns the reply with one more change to its payload, made
+// before the payload is signed and after the changes it already has.
+func (r renewReply) editing(edit func(payload map[string]interface{})) renewReply {
+	earlier := r.edit
+	r.edit = func(payload map[string]interface{}) {
+		if earlier != nil {
+			earlier(payload)
+		}
+		edit(payload)
+	}
+	return r
+}
+
+// changedOnTheWay returns the reply with a change to the answer, made after
+// the payload and its signature are in it.
+func (r renewReply) changedOnTheWay(change func(answer map[string]interface{})) renewReply {
+	earlier := r.outer
+	r.outer = func(answer map[string]interface{}) {
+		if earlier != nil {
+			earlier(answer)
+		}
+		change(answer)
+	}
+	return r
 }
 
 func TestSignedRefusalWithItsStatusChangedToSuccessIsNoSession(t *testing.T) {

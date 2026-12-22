@@ -69,6 +69,18 @@ var (
 	// requiring the secret in the AuthForge dashboard under the app's
 	// Settings, General, "App secret requirement".
 	ErrAppSecretRequired = errors.New("authforge: app secret required")
+	// ErrKillSwitch matches kill_switch: the app's owner switched the app off
+	// for its users (the kill switch in the dashboard). Login, ValidateLicense,
+	// a renewal, a check-in and ActivateOffline fail with it while the switch
+	// is on. Error.KillSwitchMessage holds the owner's text for the users, if
+	// there is one. It is definitive, and reported only from a refusal the
+	// server signed for the request at hand (see Error).
+	ErrKillSwitch = errors.New("authforge: kill_switch")
+	// ErrSignedOut matches signed_out: the session was issued before "sign
+	// out everywhere" on its license, and ended at its check-in or renewal.
+	// The license is still active and a new Login works. It is definitive,
+	// and reported only from a signed refusal, as ErrKillSwitch is.
+	ErrSignedOut = errors.New("authforge: signed_out")
 	// Self-serve offline activation (ActivateOffline) refusals.
 	ErrOfflineActivationDisabled          = errors.New("authforge: offline activation disabled for this app")
 	ErrOfflineActivationRequiresPerpetual = errors.New("authforge: offline activation requires a perpetual license")
@@ -104,6 +116,9 @@ var serverErrorSentinels = map[string]error{
 	"demo_quota_exceeded":     nil,
 	"server_error":            ErrServerError,
 	"system_error":            ErrServerError,
+	// Only inside a refusal the server signed: see signedOnlyErrorCodes.
+	"kill_switch": ErrKillSwitch,
+	"signed_out":  ErrSignedOut,
 
 	"offline_activation_disabled":           ErrOfflineActivationDisabled,
 	"offline_activation_requires_perpetual": ErrOfflineActivationRequiresPerpetual,
@@ -126,6 +141,11 @@ const appSecretRequiredMessage = "app_secret_required: this app requires its app
 // app_burn_cap_reached, bad_request, invalid_key, every http_error_<status>,
 // invalid_json_response, unexpected_response, SDK-local codes such as
 // nonce_mismatch, and codes this SDK version doesn't know yet.
+//
+// kill_switch (the app was switched off for its users) and signed_out ("sign
+// out everywhere" on the license) are reported only from a refusal the server
+// signed for the request at hand; an answer that carries either without a
+// valid signature is unexpected_response, which is transient.
 var definitiveErrorCodes = map[string]struct{}{
 	"revoked":             {},
 	"expired":             {},
@@ -137,12 +157,25 @@ var definitiveErrorCodes = map[string]struct{}{
 	"invalid_app":         {},
 	"app_secret_required": {},
 	"signature_mismatch":  {},
+	"kill_switch":         {},
+	"signed_out":          {},
 
 	"offline_activation_disabled":           {},
 	"offline_activation_requires_perpetual": {},
 	"offline_activation_requires_seats":     {},
 	"offline_activation_limit_reached":      {},
 	"offline_file_rejected":                 {},
+}
+
+// signedOnlyErrorCodes are the codes of the kill switch and of "sign out
+// everywhere". The server sends them only inside a signed refusal, next to an
+// unsigned code that older SDKs know (app_disabled, session_expired). They
+// end a session, so this SDK takes them from a refusal it has verified
+// (readSignedFailure) and from nowhere else: as the unsigned error of an
+// answer they are unexpected_response (mapServerError).
+var signedOnlyErrorCodes = map[string]struct{}{
+	"kill_switch": {},
+	"signed_out":  {},
 }
 
 // errSessionReplaced reports a check-in whose session was logged out or
@@ -161,11 +194,24 @@ var serverErrorCodeRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // for example "authforge: license revoked: revoked". For app_secret_required
 // it goes on to say what to change (set Config.AppSecret, or stop requiring
 // the secret in the dashboard); Code stays "app_secret_required".
+//
+// Two codes come only from a refusal that AuthForge signed for the request
+// at hand: "kill_switch" (the app's owner switched the app off for its
+// users; ErrKillSwitch) and "signed_out" ("sign out everywhere" on the
+// license; ErrSignedOut). For kill_switch, Error() is "authforge:
+// kill_switch", followed by the owner's text when there is one ("authforge:
+// kill_switch: <text>"), and KillSwitchMessage holds that text alone.
 type Error struct {
-	Code     string
-	message  string
-	sentinel error
-	cause    error
+	Code string
+	// KillSwitchMessage is, for kill_switch, the text the app's owner wrote
+	// for the app's users when switching the app off, taken from the refusal
+	// AuthForge signed. Plain text of up to 200 characters: never render it
+	// as HTML or Markdown. It is "" when the owner wrote none, and for every
+	// other code.
+	KillSwitchMessage string
+	message           string
+	sentinel          error
+	cause             error
 }
 
 func (e *Error) Error() string {
@@ -186,8 +232,8 @@ func (e *Error) Unwrap() []error {
 // IsTransient reports whether retrying later can succeed: every code except
 // the definitive revoked, expired, hwid_mismatch, blocked, session_expired,
 // malformed_request, app_disabled, invalid_app, app_secret_required,
-// signature_mismatch, the offline_activation_* refusals and
-// offline_file_rejected. Unknown codes are transient.
+// signature_mismatch, kill_switch, signed_out, the offline_activation_*
+// refusals and offline_file_rejected. Unknown codes are transient.
 func (e *Error) IsTransient() bool {
 	return isTransientCode(e.Code)
 }
@@ -195,8 +241,8 @@ func (e *Error) IsTransient() bool {
 // IsFatal reports whether AuthForge definitively rejected the session or
 // license (revoked, expired, hwid_mismatch, blocked, session_expired,
 // malformed_request, app_disabled, invalid_app, app_secret_required,
-// signature_mismatch, the offline_activation_* refusals,
-// offline_file_rejected).
+// signature_mismatch, kill_switch, signed_out, the offline_activation_*
+// refusals, offline_file_rejected).
 func (e *Error) IsFatal() bool {
 	return !e.IsTransient()
 }
@@ -320,6 +366,13 @@ type Config struct {
 	// the background goroutine with no SDK lock held, so it may call Logout.
 	// With neither callback set, a transient failure prints a one-line
 	// warning to stderr and a fatal one clears the session silently.
+	//
+	// This is where a running app learns of the kill switch (Code
+	// "kill_switch", with the owner's text in err.KillSwitchMessage) and of
+	// "sign out everywhere" (Code "signed_out"). The SDK never ends the
+	// process, for these or for any other failure: what the app does is its
+	// own decision. OnFailure receives the same failures as text only
+	// ("authforge: kill_switch: <the owner's text>").
 	OnHeartbeatFailure func(err *Error)
 	RequestTimeout     time.Duration
 	HWIDOverride       string
@@ -1252,9 +1305,11 @@ func (c *Client) serverHeartbeat(generation uint64) error {
 
 // renew asks POST /auth/renew for a new session for the license and device
 // of the current one. The request carries what Login sends (the license key
-// and, when the client has one, the app secret; not the old session token,
-// which may have expired or been signed with a rotated secret), and the
-// response is checked as a Login response is.
+// and, when the client has one, the app secret) and the token of the session
+// being renewed, expired or not, exactly as held: after "sign out
+// everywhere" the server renews only for a device that shows a session
+// issued since then, and without the token every later renewal would be
+// refused. The response is checked as a Login response is.
 func (c *Client) renew(generation uint64) error {
 	c.mu.Lock()
 	if c.sessionGeneration != generation {
@@ -1263,6 +1318,7 @@ func (c *Client) renew(generation uint64) error {
 		return errSessionReplaced
 	}
 	licenseKey := c.licenseKey
+	sessionToken := c.sessionToken
 	c.mu.Unlock()
 
 	nonce, err := generateNonce()
@@ -1275,6 +1331,9 @@ func (c *Client) renew(generation uint64) error {
 		"hwid":       c.hwid,
 		"nonce":      nonce,
 	})
+	if sessionToken != "" {
+		body["sessionToken"] = sessionToken
+	}
 	if c.sessionTTLSeconds > 0 {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
@@ -1357,11 +1416,7 @@ func (c *Client) applySignedResponse(
 	receivedMono := c.monoClock()
 	status := response["status"]
 	if !isSuccessStatus(status) {
-		serverError := extractServerError(response)
-		if serverError == "" {
-			serverError = "unknown_error"
-		}
-		return nil, mapServerError(serverError)
+		return nil, c.failureFrom(response, refusedRequest{licenseKey: licenseKey, hwid: c.hwid, nonce: expectedNonce})
 	}
 
 	payloadB64 := valueAsString(response["payload"])
@@ -1699,20 +1754,187 @@ func transportErrorCode(err error) string {
 	return "network_error"
 }
 
-// mapServerError is the failure for a server error code: the code, its
-// sentinel and a message made of the sentinel's text and the code. For
-// app_secret_required the message goes on to say what to change
+// mapServerError is the failure for the unsigned error code of an answer:
+// the code, its sentinel and a message made of the sentinel's text and the
+// code. For app_secret_required the message goes on to say what to change
 // (appSecretRequiredMessage); the code stays bare.
+//
+// The two codes that only a signed refusal may carry (signedOnlyErrorCodes)
+// are unexpected_response here, a transient code, so no unsigned answer can
+// report the kill switch or a sign-out, whichever call it answers.
 func mapServerError(serverError string) error {
-	sentinel := serverErrorSentinels[serverError]
-	message := "authforge: " + serverError
-	if sentinel != nil {
-		message = sentinel.Error() + ": " + serverError
+	if _, signedOnly := signedOnlyErrorCodes[serverError]; signedOnly {
+		return newError("unexpected_response", "authforge: unexpected_response: "+serverError+" without a signed refusal")
 	}
+	failure := serverCodeError(serverError)
 	if serverError == "app_secret_required" {
-		message = ErrAppSecretRequired.Error() + ": " + appSecretRequiredMessage
+		failure.message = ErrAppSecretRequired.Error() + ": " + appSecretRequiredMessage
 	}
-	return &Error{Code: serverError, message: message, sentinel: sentinel}
+	return failure
+}
+
+// serverCodeError is the plain failure for a server code: the code, its
+// sentinel when it has one, and the message every server code has in this
+// SDK, the sentinel's text followed by the code ("authforge: license
+// revoked: revoked"), or "authforge: <code>" for a code without a sentinel
+// and for the two whose sentinel's text is just that (kill_switch,
+// signed_out). It does not ask where the code came from: mapServerError does
+// that for an unsigned answer, and failureFrom for a signed refusal.
+func serverCodeError(code string) *Error {
+	sentinel := serverErrorSentinels[code]
+	message := "authforge: " + code
+	if sentinel != nil && sentinel.Error() != message {
+		message = sentinel.Error() + ": " + code
+	}
+	return &Error{Code: code, message: message, sentinel: sentinel}
+}
+
+// refusedRequest is what a signed refusal has to be bound to: the license
+// key, the HWID and the nonce this client sent in the request that was
+// answered (after a retry, the nonce of the attempt that was answered). For
+// a check-in the license key is the one of the client's session.
+type refusedRequest struct {
+	licenseKey string
+	hwid       string
+	nonce      string
+	// withoutNonce says the request carried no nonce at all; such a request
+	// accepts only a refusal that has none either. This SDK sends a nonce
+	// with every request, so only tests set it.
+	withoutNonce bool
+}
+
+// signedFailureKind is what readSignedFailure found in a failed answer.
+type signedFailureKind int
+
+const (
+	// signedFailureRejected: the answer has a signed part that is not this
+	// request's refusal. It is the zero value, so that a result nobody
+	// filled in ends no session.
+	signedFailureRejected signedFailureKind = iota
+	// signedFailureUnsigned: the answer has no signed part.
+	signedFailureUnsigned
+	// signedFailureAccepted: it has one, and it verifies and is bound to
+	// this request.
+	signedFailureAccepted
+)
+
+// signedFailure is the result of readSignedFailure: for an accepted refusal
+// its signed code and message ("" for none), for a rejected one the reason.
+type signedFailure struct {
+	kind    signedFailureKind
+	code    string
+	message string
+	reason  string
+}
+
+// The reasons a signed part is rejected, as they follow unexpected_response.
+const (
+	refusalIncomplete      = "the refusal's signed part is incomplete"
+	refusalBadSignature    = "the refusal's signature does not verify"
+	refusalNotARefusal     = "the signed payload is not a refusal"
+	refusalForOtherRequest = "the signed refusal is not for this request"
+)
+
+// readSignedFailure reads the signed part of a refusal (the server's
+// public-auth/signed-failure.ts; the shared cases are in
+// signed_failure_vectors.json). It returns signedFailureUnsigned when the
+// answer has neither a payload nor a signature (absent or null),
+// signedFailureAccepted when the signed part verifies and is this request's,
+// and signedFailureRejected otherwise.
+//
+// Accepted means all of: payload and signature are non-empty strings; the
+// signature over the payload text as sent verifies with one of this client's
+// public keys; the payload is a JSON object whose own status is exactly
+// "failed" and whose error is a code; its appId, licenseKey and hwid are
+// strings equal to this client's app ID and to the request's values; its
+// nonce is the request's (a request that sent none accepts only a payload
+// that has none). The comparisons are exact: no trimming and no folding of
+// case. Nothing is taken from a payload before its signature has verified.
+func (c *Client) readSignedFailure(response map[string]interface{}, request refusedRequest) signedFailure {
+	rawPayload, rawSignature := response["payload"], response["signature"]
+	if rawPayload == nil && rawSignature == nil {
+		return signedFailure{kind: signedFailureUnsigned}
+	}
+	rejected := func(reason string) signedFailure {
+		return signedFailure{kind: signedFailureRejected, reason: reason}
+	}
+	payloadB64, payloadIsString := rawPayload.(string)
+	signature, signatureIsString := rawSignature.(string)
+	if !payloadIsString || payloadB64 == "" || !signatureIsString || signature == "" {
+		return rejected(refusalIncomplete)
+	}
+	if !verifySignature(payloadB64, signature, c.publicKeys) {
+		return rejected(refusalBadSignature)
+	}
+	payload, err := decodePayload(payloadB64)
+	if err != nil || payload == nil {
+		return rejected(refusalNotARefusal)
+	}
+	if status, isString := payload["status"].(string); !isString || status != "failed" {
+		return rejected(refusalNotARefusal)
+	}
+	code, codeIsString := payload["error"].(string)
+	if !codeIsString || !serverErrorCodeRE.MatchString(code) {
+		return rejected(refusalNotARefusal)
+	}
+	// The values as the server read them from the request body (see
+	// asSentInJSON), compared with what it signed.
+	same := func(signed interface{}, sent string) bool {
+		text, isString := signed.(string)
+		return isString && text == asSentInJSON(sent)
+	}
+	signedNonce, hasNonce := payload["nonce"]
+	var nonceMatches bool
+	if request.withoutNonce {
+		nonceMatches = !hasNonce
+	} else {
+		nonceMatches = hasNonce && same(signedNonce, request.nonce)
+	}
+	if !same(payload["appId"], c.appID) ||
+		!same(payload["licenseKey"], request.licenseKey) ||
+		!same(payload["hwid"], request.hwid) ||
+		!nonceMatches {
+		return rejected(refusalForOtherRequest)
+	}
+	message, _ := payload["message"].(string)
+	return signedFailure{kind: signedFailureAccepted, code: code, message: message}
+}
+
+// failureFrom is the failure of an answer whose unsigned status is not a
+// success, for Login, ValidateLicense, a renewal, a check-in and
+// ActivateOffline. request is what the answer has to be bound to.
+//
+//   - No signed part: the unsigned error, as in every release before 3.2.0
+//     (mapServerError, where the two codes that only a signed refusal may
+//     carry become unexpected_response).
+//   - A signed part that verifies and is bound to this request: the code
+//     inside it (kill_switch, signed_out) and, for the kill switch, the
+//     owner's message. The unsigned error beside it is ignored, and so is a
+//     message beside any other code.
+//   - A signed part that does not verify, or that was signed for another
+//     request, device, license or app, or that is no refusal:
+//     unexpected_response, a transient code. It is treated as an answer that
+//     got damaged on the way, so it ends no session, and it is never the
+//     unsigned code beside it.
+func (c *Client) failureFrom(response map[string]interface{}, request refusedRequest) error {
+	signed := c.readSignedFailure(response, request)
+	switch signed.kind {
+	case signedFailureAccepted:
+		failure := serverCodeError(signed.code)
+		if signed.code == "kill_switch" && signed.message != "" {
+			failure.message = ErrKillSwitch.Error() + ": " + signed.message
+			failure.KillSwitchMessage = signed.message
+		}
+		return failure
+	case signedFailureUnsigned:
+		serverError := extractServerError(response)
+		if serverError == "" {
+			serverError = "unknown_error"
+		}
+		return mapServerError(serverError)
+	default:
+		return newError("unexpected_response", "authforge: unexpected_response: "+signed.reason)
+	}
 }
 
 // rateLimitParts is the SDK's own text for each limit the server can name;

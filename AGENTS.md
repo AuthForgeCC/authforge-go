@@ -163,7 +163,7 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 
 ## Error codes the server can return
 
-Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, demo_quota_exceeded, system_error, offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unrecognized codes are passed through verbatim.
+Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, demo_quota_exceeded, system_error, kill_switch and signed_out (only from a signed refusal, see the notes), offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unrecognized codes are passed through verbatim.
 
 Errors are `*authforge.Error` values: `authforge.ErrorCode(err)` gives the code and `authforge.IsTransient(err)` the classification. They also match the exported sentinel errors (`ErrInvalidApp`, `ErrAppSecretRequired`, `ErrInvalidKey`, `ErrAppBurnCapReached`, `ErrRevokeRequiresSession`, `ErrServerError`, and so on) with `errors.Is`. `bad_request`/`malformed_request` both map to `ErrBadRequest`, and `system_error`/`server_error` both map to `ErrServerError`.
 
@@ -173,10 +173,11 @@ Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - `/auth/heartbeat` returns `hwid_mismatch` when the HWID is no longer bound to the license (for example after an HWID reset) and `blocked` when the HWID/IP is blacklisted or not whitelisted.
 - When a session's lifetime is over and it cannot be renewed (or `DisableAutoRenew` is set), the background check reports `session_expired` (`ErrSessionExpired`).
+- `kill_switch` (`ErrKillSwitch`; the app's owner switched the app off for its users) and `signed_out` (`ErrSignedOut`; "sign out everywhere" on the license; a new `Login` works) are reported only from a refusal the server signed for this very request. Both are fatal. `err.KillSwitchMessage` is the owner's text for the app's users, or `""`. An answer that carries either code without a valid signature is `unexpected_response` (transient) and ends no session.
 - `offline_activation_*` are returned only by `ActivateOffline` (sentinels `ErrOfflineActivationDisabled`, `ErrOfflineActivationRequiresPerpetual`, `ErrOfflineActivationRequiresSeats`, `ErrOfflineActivationLimitReached`). On that endpoint `hwid_mismatch` means "no free seat for this machine". The SDK-local `offline_file_rejected` (`ErrOfflineFileRejected`) means the returned file failed local verification; the verifier's reason is in the message and `authforge.OfflineErrorCode(err)`. All five are fatal. A local write failure is `file_write_failed` (transient).
 
 Heartbeat failure classification (`err.IsTransient()` / `authforge.IsTransient(err)`):
-- **Fatal** (definitive allowlist): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, the SDK-local `signature_mismatch`, and (from `ActivateOffline` only) the four `offline_activation_*` codes and `offline_file_rejected`. The SDK clears the stored session and stops background checks before the callback runs; `IsAuthenticated()` is `false`.
+- **Fatal** (definitive allowlist): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, the SDK-local `signature_mismatch`, `kill_switch`, `signed_out`, and (from `ActivateOffline` only) the four `offline_activation_*` codes and `offline_file_rejected`. The SDK clears the stored session and stops background checks before the callback runs; `IsAuthenticated()` is `false`.
 - **Transient**: everything else, including `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `invalid_json_response`, `unexpected_response` and unknown codes. The session is kept and the SDK checks in again next interval; after the session TTL passes, the next transient failure becomes a fatal `session_expired`.
 - A failed check-in is an AuthForge verdict only when the body is a JSON object with `"status": "failed"` and a non-empty string `error`; any other failure body is `unexpected_response` (transient), with the raw `status` / `error` in the message.
 - `rate_limited` (or a 429 without an error code) is retried inside the request after 2s and 5s. When it persists, `err.Error()` says which limit was hit and when the current minute ends, if the server said so (`authforge: rate limited: rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`); the code stays `rate_limited`, so branch on `ErrorCode(err)` or `errors.Is(err, authforge.ErrRateLimited)`, never on the message. That text is unsigned and for display only: the SDK decides nothing from it and does not wait on it. `OnFailure` receives the plain `authforge: rate limited: rate_limited`. `no_credits`, `demo_quota_exceeded` and `app_burn_cap_reached` are not retried immediately; the next check-in happens at the next interval.
@@ -226,6 +227,25 @@ if required, _ := client.UpdateRequired(); required {
 ```
 
 `OnMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `MessageStatePath` names another one, and `DisableMessageState: true` writes none. `AppMessages()` lists all current ones. `UpdateRequired()` is `false, false` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+
+### Kill switch (only when asked)
+
+The app's owner can switch the app off for everyone in the dashboard, with a short message. The SDK reports it; the app decides what to do:
+
+```go
+OnHeartbeatFailure: func(err *authforge.Error) {
+	if err.Code == "kill_switch" {
+		notice := err.KillSwitchMessage // plain text; "" when the owner wrote none
+		if notice == "" {
+			notice = "This app is not available at the moment."
+		}
+		showNotice(notice)
+		requestShutdown() // the SDK never ends the process for this
+	}
+},
+```
+
+It arrives at the next `Login`, refresh or renewal in the default mode (at most one session lifetime later), and within one `HeartbeatInterval` with `OnlineHeartbeat: true`. An offline file never learns of it. `Login`, `ValidateLicense` and `ActivateOffline` return it as an `*authforge.Error` with the same field (`errors.As`, or `errors.Is(err, authforge.ErrKillSwitch)`).
 
 ### Graceful shutdown
 
@@ -308,6 +328,8 @@ OnHeartbeatFailure: func(err *authforge.Error) {
 
 ## Do NOT
 
+- Do not render `err.KillSwitchMessage` as HTML or Markdown, and do not exit before the user has seen it: it is plain text the app's owner wrote for them
+- Do not treat `unexpected_response` as the kill switch: an answer that claims `kill_switch` without a valid signature is a transient failure, and the SDK keeps the session
 - Do not render a message's `Title` or `Body` as HTML or Markdown: they are plain text
 - Do not end the app because of `UpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it: leave `AppSecret` empty; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
