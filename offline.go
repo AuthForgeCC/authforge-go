@@ -371,6 +371,7 @@ func (c *Client) LoginFromFile(pathOrText string) (*OfflineLicense, error) {
 		return nil, err
 	}
 	c.applyOfflineLicense(lic)
+	c.deliverMessages(false)
 	return lic, nil
 }
 

@@ -121,6 +121,8 @@ If the app requires its app secret, add `AppSecret: "YOUR_APP_SECRET"`. A new ap
 | `SessionTTL` | `time.Duration` | no | `0` (server default: 24h) | Session lifetime requested on `Login` and on renewal. Server clamps to `[1h, 7d]`; out-of-range values are silently clamped. Online check-ins refresh the token while preserving this lifetime. |
 | `HWIDOverride` | `string` | no | `""` | Optional custom HWID/subject string. When non-empty (for example `tg:123456789`), the SDK sends it instead of deriving the HWID from the OS machine id. Use it in containers without a unique `/etc/machine-id`, and on machines cloned from one image unless each clone gets its own machine id. `HwidSource()` reports `machine-id`, `legacy` or `override`. |
 | `AppVersion` | `string` | no | `""` | The version of your own app, for example `2.4.1`. Sent with `Login`, `ValidateLicense`, a renewal and `ActivateOffline`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Empty, nothing is sent. |
+| `OnMessage` | `func(AppMessage)` | no | `nil` | Receives each new message you wrote to your users in the dashboard. Also called from the background goroutine |
+| `MessageStatePath` | `string` | no | `""` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -152,6 +154,9 @@ For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<
 | `HwidSource()` | `string` | `machine-id`, `legacy` (no OS machine id readable; a warning went to stderr) or `override` |
 | `GetSessionData()` / `SessionData()` | `map[string]interface{}` | Payload map |
 | `GetUpdatesUntil()` / `UpdatesUntil()` | `string` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `""` when the license has none. The SDK decides nothing from it |
+| `GetAppMessages()` / `AppMessages()` | `[]AppMessage` | The current messages of the app's owner, in the dashboard's order, delivered ones included |
+| `GetMinAppVersion()` / `MinAppVersion()`, `GetLatestAppVersion()` / `LatestAppVersion()` | `string` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `UpdateRequired()`, `UpdateAvailable()` | `(bool, known bool)` | Whether `AppVersion` is older than the minimum and than the newest version; `false, false` when the SDK cannot tell. Only reported |
 | `GetAppVariables()` / `AppVariables()` | `map[string]interface{}` | App variables |
 | `GetLicenseVariables()` / `LicenseVariables()` | `map[string]interface{}` | License variables |
 
@@ -202,6 +207,24 @@ if updatesUntil := client.UpdatesUntil(); updatesUntil != "" {
 ```
 
 `""` means the license has no window (do not treat it as ended). `ValidateLicense()` returns the same value as `UpdatesUntil` on its result.
+
+### Remote messages and the minimum version (only when asked)
+
+The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
+
+```go
+cfg.AppVersion = appVersion
+cfg.MessageStatePath = stateFile
+cfg.OnMessage = func(message authforge.AppMessage) { // also called from a background goroutine
+	notices <- message // the UI shows Title and Body as plain text
+}
+// after New(cfg) and Login():
+if required, _ := client.UpdateRequired(); required {
+	showNotice("Update needed", "Version "+client.MinAppVersion()+" or newer is supported.")
+}
+```
+
+`OnMessage` gets each message once per client, before the login call returns or from a background check. `MessageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `AppMessages()` lists all current ones. `UpdateRequired()` is `false, false` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 
@@ -284,6 +307,8 @@ OnHeartbeatFailure: func(err *authforge.Error) {
 
 ## Do NOT
 
+- Do not render a message's `Title` or `Body` as HTML or Markdown: they are plain text
+- Do not end the app because of `UpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it: leave `AppSecret` empty; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it: it is definitive: the app requires its app secret and the client has none; set `AppSecret`, or the app owner stops requiring it in the dashboard

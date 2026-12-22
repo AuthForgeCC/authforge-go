@@ -58,8 +58,11 @@ type offlineActivation struct {
 // file at path is left untouched, the client is not authenticated and
 // OnFailure is not called.
 func (c *Client) ActivateOffline(licenseKey, path string) error {
-	_, err := c.activateOffline(licenseKey, path)
-	return err
+	if _, err := c.activateOffline(licenseKey, path); err != nil {
+		return err
+	}
+	c.deliverMessages(false)
+	return nil
 }
 
 func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, error) {

@@ -338,6 +338,25 @@ type Config struct {
 	// starting with a letter or a digit; the server ignores a value of another
 	// form. Left empty, nothing is sent.
 	AppVersion string
+
+	// OnMessage is called with each new message of the app's owner: during
+	// Login, LoginFromFile and ActivateOffline, before they return, and on
+	// the background goroutine after a check that brought one. Each message
+	// once per client, by its ID. A ShowOnce message is delivered once across
+	// restarts when MessageStatePath is set, and once per start without it.
+	// It should return soon. Like the failure callbacks it runs with no SDK
+	// lock held, so it may call any method of the client. The texts are plain
+	// text: never render them as HTML or Markdown.
+	OnMessage func(message AppMessage)
+
+	// MessageStatePath is a file in which the SDK remembers which ShowOnce
+	// messages OnMessage has received. Choose a place your app may write to
+	// and keeps between starts, for example in a folder of your app under
+	// os.UserConfigDir. The SDK creates the file and its folder when the
+	// first such message is delivered; it holds the IDs of the messages and
+	// nothing else. A file the SDK did not write is never overwritten. Left
+	// empty, the SDK writes no file.
+	MessageStatePath string
 }
 
 type LoginResult struct {
@@ -373,6 +392,10 @@ type Client struct {
 	sessionTTLSeconds int
 	// appVersion is the app's own version (Config.AppVersion), "" for none.
 	appVersion string
+	// onMessage and messageStatePath are Config.OnMessage and
+	// Config.MessageStatePath.
+	onMessage        func(message AppMessage)
+	messageStatePath string
 	// autoRenew keeps sessions alive past their TTL (Config.DisableAutoRenew).
 	autoRenew bool
 	// wallClock (Unix seconds) and monoClock (seconds on a clock that cannot
@@ -416,11 +439,14 @@ type Client struct {
 	// sessionGeneration changes on every Login and session reset, so a
 	// check-in that was in flight across one never writes its result back.
 	sessionGeneration uint64
+	// deliveredMessages holds the ids handed to onMessage by this client.
+	deliveredMessages  map[string]bool
+	messageStateWarned bool
 
 	heartbeatCtx    context.Context
 	heartbeatCancel context.CancelFunc
 	heartbeatWg     sync.WaitGroup
-	// inHeartbeatCallback lets Logout run from a failure callback, which
+	// inHeartbeatCallback lets Logout run from a background callback, which
 	// executes on the goroutine Logout would otherwise wait for.
 	inHeartbeatCallback atomic.Bool
 }
@@ -525,6 +551,9 @@ func New(cfg Config) (*Client, error) {
 		onHeartbeatFailure: cfg.OnHeartbeatFailure,
 		sessionTTLSeconds:  sessionTTLSeconds,
 		appVersion:         strings.TrimSpace(cfg.AppVersion),
+		onMessage:          cfg.OnMessage,
+		messageStatePath:   cfg.MessageStatePath,
+		deliveredMessages:  map[string]bool{},
 		autoRenew:          !cfg.DisableAutoRenew,
 		httpClient: &http.Client{
 			Timeout: timeout,
@@ -649,6 +678,7 @@ func (c *Client) Login(licenseKey string) (*LoginResult, error) {
 	}
 
 	c.startHeartbeat()
+	c.deliverMessages(false)
 	return result, nil
 }
 
@@ -985,6 +1015,9 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 		failure, report = c.gracePeriodCheck(generation)
 	}
 	if failure == nil {
+		if ctx.Err() == nil {
+			c.deliverMessages(true)
+		}
 		return ctx.Err() == nil
 	}
 	if ctx.Err() != nil {
