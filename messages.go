@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // AppMessage is a message the app's owner wrote in the AuthForge dashboard,
@@ -228,13 +229,17 @@ func (c *Client) deliverMessages(fromCheck bool) {
 	}
 
 	if fromCheck {
-		c.inHeartbeatCallback.Store(true)
-		defer c.inHeartbeatCallback.Store(false)
+		c.backgroundCallbacks.Add(1)
+		defer c.backgroundCallbacks.Add(-1)
 	}
 	for _, message := range pending {
 		remember := message.ShowOnce && c.messageStatePath != ""
 		if remember {
-			shown, err := readMessageState(c.messageStatePath)
+			var shown []string
+			err := c.tryMessageState(func() (err error) {
+				shown, err = readMessageState(c.messageStatePath)
+				return err
+			})
 			if err != nil {
 				c.warnMessageState(err)
 				remember = false
@@ -244,11 +249,27 @@ func (c *Client) deliverMessages(fromCheck bool) {
 		}
 		c.onMessage(message)
 		if remember {
-			if err := recordShownMessage(c.messageStatePath, message.ID); err != nil {
+			err := c.tryMessageState(func() error { return recordShownMessage(c.messageStatePath, message.ID) })
+			if err != nil {
 				c.warnMessageState(err)
 			}
 		}
 	}
+}
+
+// tryMessageState reads or writes the state file. Windows refuses access to a
+// file that another copy of the app is replacing, so a failure is tried again
+// for a tenth of a second; no longer once the file was reported unusable.
+func (c *Client) tryMessageState(action func() error) error {
+	c.mu.Lock()
+	warned := c.messageStateWarned
+	c.mu.Unlock()
+	err := action()
+	for try := 0; try < 4 && err != nil && !warned && !errors.Is(err, errNotMessageState); try++ {
+		time.Sleep(25 * time.Millisecond)
+		err = action()
+	}
+	return err
 }
 
 // warnMessageState says once that show-once messages cannot be remembered.
@@ -267,6 +288,8 @@ func (c *Client) warnMessageState(err error) {
 // messageStateLimit is how many delivered show-once messages the state file
 // remembers.
 const messageStateLimit = 500
+
+var errNotMessageState = errors.New("not an AuthForge message state file")
 
 // messageStateMu lets one client of this process write a state file at a time.
 var messageStateMu sync.Mutex
@@ -293,7 +316,7 @@ func readMessageState(path string) ([]string, error) {
 		ShownMessages []interface{} `json:"shownMessages"`
 	}
 	if err := json.Unmarshal(content, &state); err != nil || state.ShownMessages == nil {
-		return nil, errors.New("not an AuthForge message state file")
+		return nil, errNotMessageState
 	}
 	var shown []string
 	for _, entry := range state.ShownMessages {
@@ -305,30 +328,29 @@ func readMessageState(path string) ([]string, error) {
 }
 
 // recordShownMessage adds an id to the message state file. The file is read
-// again first, because another client or another copy of the app may have
-// written to it, and replaced with one rename.
+// again before and after, because another client or another copy of the app
+// may be writing to it too.
 func recordShownMessage(path, id string) error {
 	messageStateMu.Lock()
 	defer messageStateMu.Unlock()
-	before, err := readMessageState(path)
-	if err != nil {
-		return err
-	}
-	shown := make([]string, 0, len(before)+1)
-	for _, entry := range before {
-		if entry != id {
-			shown = append(shown, entry)
+	for i := 0; i < 3; i++ {
+		shown, err := readMessageState(path)
+		if err != nil || containsString(shown, id) {
+			return err
+		}
+		shown = append(shown, id)
+		if len(shown) > messageStateLimit {
+			shown = shown[len(shown)-messageStateLimit:]
+		}
+		encoded, err := json.Marshal(messageState{ShownMessages: shown})
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(path, append(encoded, '\n')); err != nil {
+			return err
 		}
 	}
-	shown = append(shown, id)
-	if len(shown) > messageStateLimit {
-		shown = shown[len(shown)-messageStateLimit:]
-	}
-	encoded, err := json.Marshal(messageState{ShownMessages: shown})
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(encoded, '\n'))
+	return nil
 }
 
 func containsString(values []string, value string) bool {

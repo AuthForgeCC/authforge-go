@@ -213,10 +213,11 @@ if updatesUntil := client.UpdatesUntil(); updatesUntil != "" {
 The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
 
 ```go
+notices := make(chan authforge.AppMessage, 16) // the UI reads from it
 cfg.AppVersion = appVersion
 cfg.MessageStatePath = stateFile
 cfg.OnMessage = func(message authforge.AppMessage) { // also called from a background goroutine
-	notices <- message // the UI shows Title and Body as plain text
+	notices <- message // buffered: Login waits for this callback. Title and Body are plain text
 }
 // after New(cfg) and Login():
 if required, _ := client.UpdateRequired(); required {

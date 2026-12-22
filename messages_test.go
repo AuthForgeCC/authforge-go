@@ -2,6 +2,7 @@ package authforge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -143,6 +144,11 @@ func TestAppMessageVectors(t *testing.T) {
 				}
 				return
 			}
+			delivered := c.Expect.AppMessages
+			if c.Surface == "check-in" {
+				delivered = vectors.Cases[0].Expect.AppMessages
+			}
+			expectVectorIDs(t, received, delivered)
 			if c.ClientNow != "" {
 				clocks.setWall(unixSeconds(parseVectorTime(t, c.ClientNow)))
 			}
@@ -315,6 +321,107 @@ func TestShowOnceMessageIsDeliveredOnceAcrossRestarts(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(app.statePath))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("files = %v (%v), want one", entries, err)
+	}
+}
+
+func expectVectorIDs(t *testing.T, received []string, want []map[string]interface{}) {
+	t.Helper()
+	ids := []string{}
+	for _, m := range want {
+		ids = append(ids, m["id"].(string))
+	}
+	if strings.Join(received, " ") != strings.Join(ids, " ") {
+		t.Fatalf("received %v, want %v", received, ids)
+	}
+}
+
+func TestMessagesOfAnActivatedFileAreDelivered(t *testing.T) {
+	vectors := loadMessageVectors(t)
+	for _, c := range vectors.Cases {
+		if c.Surface != "offline-file" {
+			continue
+		}
+		body, err := json.Marshal(map[string]string{"status": "success", "file": c.File})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newRenewServer(t)
+		srv.queue(offlineActivatePath, renewReply{status: 201, body: string(body)})
+		var received []string
+		client, _ := newMessageVectorClient(t, vectors, &received, "")
+		client.apiBaseURL = srv.URL
+		if err := client.ActivateOffline("TEST-KEY0-0000-0001", ""); err != nil {
+			t.Fatal(err)
+		}
+		expectVectorIDs(t, received, c.Expect.AppMessages)
+	}
+}
+
+func TestMessageStateFileAnotherCopyIsWritingIsTriedAgain(t *testing.T) {
+	inUse := errors.New("in use")
+	for _, c := range []struct {
+		err    error
+		errors int
+		warned bool
+		tries  int
+	}{
+		{inUse, 4, false, 5},
+		{inUse, 9, false, 5},
+		{inUse, 9, true, 1},
+		{errNotMessageState, 9, false, 1},
+	} {
+		client := &Client{messageStateWarned: c.warned}
+		tries := 0
+		err := client.tryMessageState(func() error {
+			tries++
+			if tries <= c.errors {
+				return c.err
+			}
+			return nil
+		})
+		if tries != c.tries || (err == nil) != (c.errors < c.tries) {
+			t.Fatalf("%+v: %d tries, error %v", c, tries, err)
+		}
+	}
+}
+
+// A callback of the background goroutine that logs out and in again is still
+// running while the new session's goroutine calls one too. Its next Logout
+// must not wait for itself.
+func TestOnMessageMayLogInAgainAndLogOut(t *testing.T) {
+	app := newMessageApp(t)
+	app.send(onceMessage)
+	app.answer("/auth/heartbeat")
+	app.send()
+	app.answer("/auth/validate")
+	app.answer("/auth/validate")
+	app.send(eachMessage)
+	app.answer("/auth/heartbeat")
+	second := make(chan struct{})
+	done := make(chan struct{})
+	var h *renewHarness
+	h = app.start(t, func(m AppMessage) {
+		if m.ID != "msg_1" {
+			close(second)
+			return
+		}
+		h.client.Logout()
+		if _, err := h.client.Login("license-key"); err != nil {
+			t.Errorf("login in the callback: %v", err)
+		}
+		<-second
+		// The other goroutine is past its callback once its next check runs.
+		time.Sleep(100 * time.Millisecond)
+		h.client.Logout()
+		close(done)
+	})
+	h.client.noBackgroundLoop = false
+	h.client.heartbeatInterval = 20 * time.Millisecond
+	h.login(t)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Logout waited for its own goroutine")
 	}
 }
 

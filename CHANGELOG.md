@@ -12,6 +12,7 @@
 ### Fixes
 
 - **`ErrorCode(err)` is `signature_mismatch` when `Login` or `ValidateLicense` got an answer with an invalid signature**, as documented. It was `""`, although the same code was reported for a signed answer that names another device or license and for a check-in. The error itself is unchanged: it is still `ErrSignatureMismatch`.
+- **`Logout` no longer waits for itself** when a background callback (`OnHeartbeatFailure`, `OnFailure`) logs out, logs in again, and calls `Logout` once more while the new session's background check is or was in a callback.
 
 ## 3.1.0
 

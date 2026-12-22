@@ -446,9 +446,11 @@ type Client struct {
 	heartbeatCtx    context.Context
 	heartbeatCancel context.CancelFunc
 	heartbeatWg     sync.WaitGroup
-	// inHeartbeatCallback lets Logout run from a background callback, which
-	// executes on the goroutine Logout would otherwise wait for.
-	inHeartbeatCallback atomic.Bool
+	// backgroundCallbacks counts the callbacks running on a background
+	// goroutine. It lets Logout run from one, on the goroutine Logout would
+	// otherwise wait for. A count, because a callback may log out, log in
+	// again and still run while the new session's goroutine calls one too.
+	backgroundCallbacks atomic.Int32
 }
 
 // collectPublicKeyStrings returns the canonical (de-duplicated, trimmed)
@@ -786,7 +788,7 @@ func (c *Client) Logout() {
 
 	if cancel != nil {
 		cancel()
-		if !c.inHeartbeatCallback.Load() {
+		if c.backgroundCallbacks.Load() == 0 {
 			c.heartbeatWg.Wait()
 		}
 	}
@@ -1042,7 +1044,7 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 		return ctx.Err() == nil
 	}
 
-	c.inHeartbeatCallback.Store(true)
+	c.backgroundCallbacks.Add(1)
 	if c.onHeartbeatFailure != nil {
 		c.onHeartbeatFailure(failure)
 	} else if c.onFailure != nil {
@@ -1050,7 +1052,7 @@ func (c *Client) heartbeatTick(ctx context.Context, onlineHeartbeat bool) bool {
 	} else if failure.IsTransient() {
 		fmt.Fprintf(c.stderr, "AuthForge: background check failed (%s); retrying next interval\n", failure.Code)
 	}
-	c.inHeartbeatCallback.Store(false)
+	c.backgroundCallbacks.Add(-1)
 	return failure.IsTransient() && ctx.Err() == nil
 }
 
