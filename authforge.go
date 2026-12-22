@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,20 +344,25 @@ type Config struct {
 	// Login, LoginFromFile and ActivateOffline, before they return, and on
 	// the background goroutine after a check that brought one. Each message
 	// once per client, by its ID. A ShowOnce message is delivered once across
-	// restarts when MessageStatePath is set, and once per start without it.
+	// restarts (see MessageStatePath).
 	// It should return soon. Like the failure callbacks it runs with no SDK
 	// lock held, so it may call any method of the client. The texts are plain
 	// text: never render them as HTML or Markdown.
 	OnMessage func(message AppMessage)
 
-	// MessageStatePath is a file in which the SDK remembers which ShowOnce
-	// messages OnMessage has received. Choose a place your app may write to
-	// and keeps between starts, for example in a folder of your app under
-	// os.UserConfigDir. The SDK creates the file and its folder when the
-	// first such message is delivered; it holds the IDs of the messages and
-	// nothing else. A file the SDK did not write is never overwritten. Left
-	// empty, the SDK writes no file.
+	// MessageStatePath is the file in which the SDK remembers which ShowOnce
+	// messages OnMessage has received. Left empty, it is a file for this app in
+	// the user's own data folder: %LOCALAPPDATA%\AuthForge\messages on Windows,
+	// ~/Library/Application Support/AuthForge/messages on macOS, otherwise
+	// $XDG_STATE_HOME/authforge/messages or ~/.local/state/authforge/messages.
+	// The SDK creates the file and its folder when the first such message is
+	// delivered; it holds the IDs of the messages and nothing else. A file the
+	// SDK did not write is never overwritten.
 	MessageStatePath string
+
+	// DisableMessageState turns that file off: the SDK writes none, and a
+	// ShowOnce message is delivered once per start.
+	DisableMessageState bool
 }
 
 type LoginResult struct {
@@ -392,8 +398,8 @@ type Client struct {
 	sessionTTLSeconds int
 	// appVersion is the app's own version (Config.AppVersion), "" for none.
 	appVersion string
-	// onMessage and messageStatePath are Config.OnMessage and
-	// Config.MessageStatePath.
+	// onMessage is Config.OnMessage, and messageStatePath the file in use, or
+	// "" for none.
 	onMessage        func(message AppMessage)
 	messageStatePath string
 	// autoRenew keeps sessions alive past their TTL (Config.DisableAutoRenew).
@@ -542,6 +548,13 @@ func New(cfg Config) (*Client, error) {
 		resolvedHWID, hwidSource = resolveHWID(strings.TrimSpace(cfg.AppID), defaultStderr)
 	}
 
+	messageStatePath := cfg.MessageStatePath
+	if cfg.DisableMessageState {
+		messageStatePath = ""
+	} else if messageStatePath == "" {
+		messageStatePath = defaultMessageStatePath(strings.TrimSpace(cfg.AppID), runtime.GOOS, os.Getenv)
+	}
+
 	client := &Client{
 		appID:              strings.TrimSpace(cfg.AppID),
 		appSecret:          strings.TrimSpace(cfg.AppSecret),
@@ -554,7 +567,7 @@ func New(cfg Config) (*Client, error) {
 		sessionTTLSeconds:  sessionTTLSeconds,
 		appVersion:         strings.TrimSpace(cfg.AppVersion),
 		onMessage:          cfg.OnMessage,
-		messageStatePath:   cfg.MessageStatePath,
+		messageStatePath:   messageStatePath,
 		deliveredMessages:  map[string]bool{},
 		autoRenew:          !cfg.DisableAutoRenew,
 		httpClient: &http.Client{

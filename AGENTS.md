@@ -122,7 +122,8 @@ If the app requires its app secret, add `AppSecret: "YOUR_APP_SECRET"`. A new ap
 | `HWIDOverride` | `string` | no | `""` | Optional custom HWID/subject string. When non-empty (for example `tg:123456789`), the SDK sends it instead of deriving the HWID from the OS machine id. Use it in containers without a unique `/etc/machine-id`, and on machines cloned from one image unless each clone gets its own machine id. `HwidSource()` reports `machine-id`, `legacy` or `override`. |
 | `AppVersion` | `string` | no | `""` | The version of your own app, for example `2.4.1`. Sent with `Login`, `ValidateLicense`, a renewal and `ActivateOffline`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Empty, nothing is sent. |
 | `OnMessage` | `func(AppMessage)` | no | `nil` | Receives each new message you wrote to your users in the dashboard. Also called from the background goroutine |
-| `MessageStatePath` | `string` | no | `""` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
+| `MessageStatePath` | `string` | no | `""` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `DisableMessageState: true` writes no file, and such a message then comes once per start |
+| `DisableMessageState` | `bool` | no | `false` | Writes no such file |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -215,7 +216,6 @@ The app's owner writes messages and sets a minimum version in the dashboard (the
 ```go
 notices := make(chan authforge.AppMessage, 16) // the UI reads from it
 cfg.AppVersion = appVersion
-cfg.MessageStatePath = stateFile
 cfg.OnMessage = func(message authforge.AppMessage) { // also called from a background goroutine
 	notices <- message // buffered: Login waits for this callback. Title and Body are plain text
 }
@@ -225,7 +225,7 @@ if required, _ := client.UpdateRequired(); required {
 }
 ```
 
-`OnMessage` gets each message once per client, before the login call returns or from a background check. `MessageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `AppMessages()` lists all current ones. `UpdateRequired()` is `false, false` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+`OnMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `MessageStatePath` names another one, and `DisableMessageState: true` writes none. `AppMessages()` lists all current ones. `UpdateRequired()` is `false, false` when the SDK cannot tell (no session, or `AppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 

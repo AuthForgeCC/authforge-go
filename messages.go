@@ -1,11 +1,14 @@
 package authforge
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -283,6 +286,33 @@ func (c *Client) warnMessageState(err error) {
 			"AuthForge: cannot use the message state file %s (%v); show-once messages are shown again at the next start\n",
 			c.messageStatePath, err)
 	}
+}
+
+// defaultMessageStatePath returns the message state file of an app that names
+// none: one per app in the user's own data folder, the same for every
+// AuthForge SDK. It is "" when there is no such folder (a service without
+// HOME).
+func defaultMessageStatePath(appID, goos string, getenv func(string) string) string {
+	home := getenv("HOME")
+	folder := "AuthForge"
+	var base string
+	switch goos {
+	case "windows":
+		base = getenv("LOCALAPPDATA")
+	case "darwin":
+		base = filepath.Join(home, "Library", "Application Support")
+	default:
+		folder = "authforge"
+		base = getenv("XDG_STATE_HOME")
+		if base == "" {
+			base = filepath.Join(home, ".local", "state")
+		}
+	}
+	if !filepath.IsAbs(base) {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(appID))
+	return filepath.Join(base, folder, "messages", hex.EncodeToString(sum[:16])+".json")
 }
 
 // messageStateLimit is how many delivered show-once messages the state file

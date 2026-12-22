@@ -89,6 +89,8 @@ func newMessageVectorClient(t *testing.T, vectors messageVectorFile, received *[
 		APIBaseURL:   "http://127.0.0.1:9",
 		AppVersion:   appVersion,
 		OnMessage:    func(m AppMessage) { *received = append(*received, m.ID) },
+
+		DisableMessageState: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,8 +240,10 @@ var (
 type messageApp struct {
 	srv       *renewServer
 	statePath string
-	fields    map[string]interface{}
-	received  []string
+	// defaultState leaves the choice of the state file to the SDK.
+	defaultState bool
+	fields       map[string]interface{}
+	received     []string
 }
 
 func newMessageApp(t *testing.T) *messageApp {
@@ -268,6 +272,7 @@ func (a *messageApp) start(t *testing.T, onMessage func(AppMessage)) *renewHarne
 		cfg.OnlineHeartbeat = true
 		cfg.OnMessage = onMessage
 		cfg.MessageStatePath = a.statePath
+		cfg.DisableMessageState = a.statePath == "" && !a.defaultState
 	})
 }
 
@@ -425,7 +430,45 @@ func TestOnMessageMayLogInAgainAndLogOut(t *testing.T) {
 	}
 }
 
-func TestNoMessageStateFileWithoutAPathOrACallback(t *testing.T) {
+func TestDefaultMessageStateFile(t *testing.T) {
+	home := t.TempDir()
+	state := filepath.Join(home, "state")
+	name := filepath.Join("messages", "b58b0cb4ecdea3c65311b4ca8833fe47.json")
+	for _, c := range []struct {
+		goos string
+		env  map[string]string
+		want string
+	}{
+		{"windows", map[string]string{"LOCALAPPDATA": home, "HOME": state}, filepath.Join(home, "AuthForge", name)},
+		{"darwin", map[string]string{"HOME": home}, filepath.Join(home, "Library", "Application Support", "AuthForge", name)},
+		{"linux", map[string]string{"HOME": home}, filepath.Join(home, ".local", "state", "authforge", name)},
+		{"linux", map[string]string{"HOME": home, "XDG_STATE_HOME": state}, filepath.Join(state, "authforge", name)},
+		{"windows", nil, ""},
+		{"darwin", nil, ""},
+		{"linux", nil, ""},
+		{"linux", map[string]string{"HOME": "relative"}, ""},
+	} {
+		if got := defaultMessageStatePath("test-app", c.goos, func(key string) string { return c.env[key] }); got != c.want {
+			t.Fatalf("%s %v: %q, want %q", c.goos, c.env, got, c.want)
+		}
+	}
+
+	for _, key := range []string{"LOCALAPPDATA", "HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, home)
+	}
+	app := newMessageApp(t)
+	app.defaultState = true
+	app.send(onceMessage)
+	path := app.login(t).client.messageStatePath
+	app.login(t)
+	app.expectReceived(t, "msg_1")
+	if !strings.HasPrefix(path, home) {
+		t.Fatalf("the state file is %q", path)
+	}
+	expectFile(t, path, "{\"shownMessages\":[\"msg_1\"]}\n")
+}
+
+func TestNoMessageStateFileWhenTurnedOffOrWithoutACallback(t *testing.T) {
 	app := newMessageApp(t)
 	app.send(onceMessage)
 	for i := 0; i < 2; i++ {
