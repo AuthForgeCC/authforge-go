@@ -420,7 +420,7 @@ func TestActivateOfflineWithoutAppSecretSendsRequest(t *testing.T) {
 		gotFields = append(gotFields, k)
 	}
 	sort.Strings(gotFields)
-	if want := []string{"appId", "hwid", "licenseKey", "nonce"}; !reflect.DeepEqual(gotFields, want) {
+	if want := []string{"appId", "hwid", "hwidSource", "licenseKey", "nonce"}; !reflect.DeepEqual(gotFields, want) {
 		t.Fatalf("body fields = %v, want exactly %v (no appSecret)", gotFields, want)
 	}
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {

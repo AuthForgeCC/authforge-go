@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -199,7 +201,9 @@ func TestRequestBodiesWithAndWithoutAppSecret(t *testing.T) {
 				if ttl > 0 {
 					ttlPart = `,"ttlSeconds":7200`
 				}
-				session := `{"appId":"app",` + secretPart + `"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"`
+				// The HWID report (here: an override) goes with a validation,
+				// a renewal and an activation, and never with a self-ban.
+				session := `{"appId":"app",` + secretPart + `"hwid":"device-1","hwidSource":"override","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"`
 				want := []sentBody{
 					{"/auth/validate", session + ttlPart + `}`},
 					{"/auth/selfban", `{"appId":"app",` + secretPart + `"blacklistHwid":true,"blacklistIp":false,"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `","revokeLicense":false}`},
@@ -261,7 +265,7 @@ func TestRequestBodiesWithAppVersion(t *testing.T) {
 			}
 			h.expectLive(t, "token.renew")
 
-			sessionFields := `{"appId":"app",` + tc.field + `"hwid":"device-1","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"`
+			sessionFields := `{"appId":"app",` + tc.field + `"hwid":"device-1","hwidSource":"override","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"`
 			session := sessionFields + `}`
 			want := []sentBody{
 				{"/auth/validate", session},
@@ -274,6 +278,112 @@ func TestRequestBodiesWithAppVersion(t *testing.T) {
 			}
 			if got := recorder.all(); !reflect.DeepEqual(got, want) {
 				t.Fatalf("requests:\n got %v\nwant %v", got, want)
+			}
+		})
+	}
+}
+
+// What the SDK knows about the HWID goes with ValidateLicense, Login, a
+// renewal and ActivateOffline, in fixed words, and with nothing else: a
+// check-in and a self-ban are byte for byte what 3.2.0 sent. One client
+// sends one HWID in all of them.
+func TestRequestBodiesCarryTheHwidReport(t *testing.T) {
+	machineHWID := hwidFromMachineID("app", testMachineID)
+	noFile := readFailed("open /etc/machine-id: no such file or directory", hwidReasonNoFile)
+	for _, tc := range []struct {
+		name         string
+		construction machineIDRead
+		late         machineIDRead
+		interfaces   []net.Interface
+		hwid         func() string
+		report       string
+		warnings     int
+	}{
+		{"machine_id_first", readOK(1), noFile, nil, func() string { return machineHWID }, `"hwidRead":"first","hwidSource":"machine-id",`, 0},
+		{"machine_id_retry", readOK(2), noFile, nil, func() string { return machineHWID }, `"hwidRead":"retry","hwidSource":"machine-id",`, 0},
+		{"machine_id_late", readFailed("ioreg: no answer within 5s", hwidReasonTimeout), readOK(1), nil, func() string { return machineHWID }, `"hwidRead":"late","hwidSource":"machine-id",`, 0},
+		{"legacy_without_an_address", noFile, noFile, nil,
+			func() string { return hwidFromMachineID("app", legacyMachineIDPrefix+legacyFingerprint()) },
+			`"hwidFallbackAddress":"none","hwidFallbackReason":"no-file","hwidSource":"legacy",`, 1},
+		{"legacy_with_an_address", noFile, readFailed("ioreg: exit status 1", hwidReasonFailed), []net.Interface{testInterface},
+			func() string { return hwidFromMachineID("app", legacyMachineIDPrefix+legacyFingerprint()) },
+			`"hwidFallbackAddress":"found","hwidFallbackReason":"failed","hwidSource":"legacy",`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinNonce(t, secretTestNonce)
+			reads := stubMachineIDReads(t, tc.construction, tc.late)
+			stubInterfaces(t, tc.interfaces, nil)
+			stderr := &lockedBuffer{}
+			previous := defaultStderr
+			defaultStderr = stderr
+			srv := newRenewServer(t)
+			h := newRenewHarness(t, srv, secretConfig(func(cfg *Config) {
+				cfg.HWIDOverride = ""
+				cfg.AppVersion = "1.2.3"
+				cfg.OnlineHeartbeat = true
+			}))
+			defaultStderr = previous
+			recorder := recordBodies(h.client)
+			if stderr.String() != "" {
+				t.Fatalf("New wrote %q", stderr.String())
+			}
+
+			if _, err := h.client.ValidateLicense("LICENSE-KEY"); err != nil {
+				t.Fatalf("ValidateLicense: %v", err)
+			}
+			srv.queue("/auth/selfban", renewReply{status: 200, body: `{"status":"ok"}`})
+			if _, err := h.client.SelfBan("LICENSE-KEY", "", true, true, false); err != nil {
+				t.Fatalf("SelfBan before a session: %v", err)
+			}
+			srv.queue("/auth/offline/activate", renewReply{status: 403, body: failedBody("offline_activation_disabled")})
+			if err := h.client.ActivateOffline("LICENSE-KEY", ""); !errors.Is(err, ErrOfflineActivationDisabled) {
+				t.Fatalf("ActivateOffline: %v, want the server's refusal", err)
+			}
+			h.login(t)
+			srv.queue("/auth/heartbeat", renewReply{status: 401, body: failedBody("session_expired")})
+			if !h.tick() {
+				t.Fatal("the renewal ended background checks")
+			}
+			h.expectLive(t, "token.renew")
+			srv.queue("/auth/selfban", renewReply{status: 200, body: `{"status":"ok"}`})
+			if _, err := h.client.SelfBan("", "", false, true, false); err != nil {
+				t.Fatalf("SelfBan with a session: %v", err)
+			}
+
+			hwid := tc.hwid()
+			if h.client.HWID() != hwid {
+				t.Fatalf("HWID = %s, want %s", h.client.HWID(), hwid)
+			}
+			sessionFields := `{"appId":"app","appVersion":"1.2.3","hwid":"` + hwid + `",` + tc.report + `"licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `"`
+			session := sessionFields + `}`
+			want := []sentBody{
+				{"/auth/validate", session},
+				{"/auth/selfban", `{"appId":"app","blacklistHwid":true,"blacklistIp":false,"hwid":"` + hwid + `","licenseKey":"LICENSE-KEY","nonce":"` + secretTestNonce + `","revokeLicense":false}`},
+				{"/auth/offline/activate", session},
+				{"/auth/validate", session},
+				{"/auth/heartbeat", `{"appId":"app","hwid":"` + hwid + `","nonce":"` + secretTestNonce + `","sessionToken":"token.validate"}`},
+				{"/auth/renew", sessionFields + `,"sessionToken":"token.validate"}`},
+				{"/auth/selfban", `{"appId":"app","blacklistHwid":true,"blacklistIp":false,"hwid":"` + hwid + `","revokeLicense":false,"sessionToken":"token.renew"}`},
+			}
+			got := recorder.all()
+			if len(got) != len(want) {
+				t.Fatalf("%d requests, want %d: %v", len(got), len(want), got)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("request %d:\n got %s %s\nwant %s %s", i+1, got[i].path, got[i].raw, want[i].path, want[i].raw)
+				}
+			}
+			// The machine id was read in New and at most once more.
+			wantReads := []bool{false}
+			if tc.construction.id == "" {
+				wantReads = append(wantReads, true)
+			}
+			if !reflect.DeepEqual(reads.seen(), wantReads) {
+				t.Fatalf("reads = %v, want %v", reads.seen(), wantReads)
+			}
+			if got := strings.Count(stderr.String(), "\n"); got != tc.warnings {
+				t.Fatalf("%d warning lines, want %d: %q", got, tc.warnings, stderr.String())
 			}
 		})
 	}

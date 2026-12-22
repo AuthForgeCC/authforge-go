@@ -465,9 +465,9 @@ type Client struct {
 	// tests run heartbeatTick themselves.
 	noBackgroundLoop bool
 
-	hwid string
-	// hwidSource is HwidSourceMachineID, HwidSourceLegacy or HwidSourceOverride.
-	hwidSource string
+	// The HWID with its source; pending until its first use when New could
+	// not read the OS machine id. Read it through deviceID.
+	hwidState *hwidState
 
 	mu           sync.Mutex
 	licenseKey   string
@@ -595,11 +595,7 @@ func New(cfg Config) (*Client, error) {
 		}
 	}
 
-	resolvedHWID := strings.TrimSpace(cfg.HWIDOverride)
-	hwidSource := HwidSourceOverride
-	if resolvedHWID == "" {
-		resolvedHWID, hwidSource = resolveHWID(strings.TrimSpace(cfg.AppID), defaultStderr)
-	}
+	hwid := newHWIDState(strings.TrimSpace(cfg.AppID), strings.TrimSpace(cfg.HWIDOverride), defaultStderr)
 
 	messageStatePath := cfg.MessageStatePath
 	if cfg.DisableMessageState {
@@ -630,8 +626,7 @@ func New(cfg Config) (*Client, error) {
 		stderr:           defaultStderr,
 		wallClock:        systemWallClock,
 		monoClock:        systemMonotonicClock,
-		hwid:             resolvedHWID,
-		hwidSource:       hwidSource,
+		hwidState:        hwid,
 		sessionData:      map[string]interface{}{},
 		appVariables:     map[string]interface{}{},
 		licenseVariables: map[string]interface{}{},
@@ -710,10 +705,28 @@ func (c *Client) wallTime() time.Time {
 
 // HwidSource reports where HWID came from: HwidSourceMachineID
 // ("machine-id", the OS machine id), HwidSourceLegacy ("legacy", the pre-2.0
-// fingerprint, used when no machine id was readable; New printed a warning
-// saying why) or HwidSourceOverride ("override", Config.HWIDOverride).
+// fingerprint, used when no machine id was readable in New and again at the
+// first use of the HWID; a warning on stderr then says why) or
+// HwidSourceOverride ("override", Config.HWIDOverride). Like HWID, the
+// first call may read the machine id once more.
 func (c *Client) HwidSource() string {
-	return c.hwidSource
+	return c.hwidState.settle().source
+}
+
+// deviceID is the HWID every request, file check and activation request of
+// this client uses. The first call settles a pending HWID (see hwidState).
+func (c *Client) deviceID() string {
+	return c.hwidState.settle().hwid
+}
+
+// addHwidReport adds to a request body what the SDK knows about the HWID it
+// carries: hwidSource and, with it, hwidRead or hwidFallbackReason and
+// hwidFallbackAddress. Fixed words only; the server records them and
+// decides nothing from them. A check-in and a self-ban do not carry them.
+func (c *Client) addHwidReport(body map[string]interface{}) {
+	for key, value := range c.hwidState.reportFields() {
+		body[key] = value
+	}
 }
 
 // withAppSecret adds the appSecret field to a request body when the client
@@ -781,8 +794,8 @@ func (c *Client) SelfBan(
 	currentSession := c.sessionToken
 	currentLicense := c.licenseKey
 	currentKind := c.sessionKind
-	hwid := c.hwid
 	c.mu.Unlock()
+	hwid := c.deviceID()
 
 	resolvedSession := strings.TrimSpace(sessionToken)
 	explicitLicense := strings.TrimSpace(licenseKey)
@@ -997,13 +1010,14 @@ func (c *Client) validateOnce(licenseKey string, persistSession bool, invokeOnNe
 	body := c.withAppSecret(map[string]interface{}{
 		"appId":      c.appID,
 		"licenseKey": licenseKey,
-		"hwid":       c.hwid,
+		"hwid":       c.deviceID(),
 		"nonce":      nonce,
 	})
 	if c.sessionTTLSeconds > 0 {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
 	c.addAppVersion(body)
+	c.addHwidReport(body)
 
 	response, err := c.postJSON("/auth/validate", body, invokeOnNetworkFailure)
 	if err != nil {
@@ -1287,7 +1301,7 @@ func (c *Client) serverHeartbeat(generation uint64) error {
 		"appId":        c.appID,
 		"sessionToken": sessionToken,
 		"nonce":        nonce,
-		"hwid":         c.hwid,
+		"hwid":         c.deviceID(),
 	}
 
 	// Network failures surface once, through the heartbeat failure callback.
@@ -1328,7 +1342,7 @@ func (c *Client) renew(generation uint64) error {
 	body := c.withAppSecret(map[string]interface{}{
 		"appId":      c.appID,
 		"licenseKey": licenseKey,
-		"hwid":       c.hwid,
+		"hwid":       c.deviceID(),
 		"nonce":      nonce,
 	})
 	if sessionToken != "" {
@@ -1338,6 +1352,7 @@ func (c *Client) renew(generation uint64) error {
 		body["ttlSeconds"] = c.sessionTTLSeconds
 	}
 	c.addAppVersion(body)
+	c.addHwidReport(body)
 
 	response, err := c.postJSON(renewPath, body, false)
 	if err != nil {
@@ -1416,7 +1431,7 @@ func (c *Client) applySignedResponse(
 	receivedMono := c.monoClock()
 	status := response["status"]
 	if !isSuccessStatus(status) {
-		return nil, c.failureFrom(response, refusedRequest{licenseKey: licenseKey, hwid: c.hwid, nonce: expectedNonce})
+		return nil, c.failureFrom(response, refusedRequest{licenseKey: licenseKey, hwid: c.deviceID(), nonce: expectedNonce})
 	}
 
 	payloadB64 := valueAsString(response["payload"])
@@ -1446,7 +1461,7 @@ func (c *Client) applySignedResponse(
 	// A validly signed response for another machine or license must not be
 	// accepted, or one license could be relayed to any number of devices.
 	// Check-ins compare with the session's license key.
-	if !payloadMatchesRequest(payload, c.hwid, licenseKey) {
+	if !payloadMatchesRequest(payload, c.deviceID(), licenseKey) {
 		return nil, &Error{
 			Code:     "signature_mismatch",
 			message:  "authforge: signed response is for a different device or license",

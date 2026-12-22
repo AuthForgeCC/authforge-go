@@ -663,6 +663,7 @@ func TestDefaultModeRenewsLapsedSession(t *testing.T) {
 	for _, ttl := range []time.Duration{0, 2 * time.Hour} {
 		ttl := ttl
 		t.Run(ttl.String(), func(t *testing.T) {
+			stubMachineIDReads(t, readOK(1), readOK(1))
 			srv := newRenewServer(t)
 			h := newRenewHarness(t, srv, func(cfg *Config) { cfg.SessionTTL = ttl })
 			h.login(t)
@@ -683,9 +684,14 @@ func TestDefaultModeRenewsLapsedSession(t *testing.T) {
 				keys = append(keys, key)
 			}
 			sort.Strings(keys)
-			want := []string{"appId", "appSecret", "hwid", "licenseKey", "nonce", "sessionToken"}
+			// The harness has no HWID override: the machine id read is the
+			// stubbed one, so the report says machine-id and its read.
+			want := []string{"appId", "appSecret", "hwid", "hwidRead", "hwidSource", "licenseKey", "nonce", "sessionToken"}
+			if body["hwidSource"] != "machine-id" || body["hwidRead"] != "first" {
+				t.Fatalf("renewal report = %v %v, want machine-id first", body["hwidSource"], body["hwidRead"])
+			}
 			if ttl > 0 {
-				want = []string{"appId", "appSecret", "hwid", "licenseKey", "nonce", "sessionToken", "ttlSeconds"}
+				want = []string{"appId", "appSecret", "hwid", "hwidRead", "hwidSource", "licenseKey", "nonce", "sessionToken", "ttlSeconds"}
 				if body["ttlSeconds"] != float64(7200) {
 					t.Fatalf("ttlSeconds = %v, want 7200", body["ttlSeconds"])
 				}

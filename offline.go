@@ -328,8 +328,13 @@ func VerifyLicenseFile(file string, opts VerifyLicenseFileOptions) (*OfflineLice
 // HWID returns the hardware id this client sends to AuthForge (or the
 // configured HWIDOverride). Customers on air-gapped machines report this
 // value to the operator so an offline `.authforge` file can be bound to it.
+//
+// When New could not read the OS machine id, the first call that needs the
+// HWID (this one included) reads it once more, which on macOS can take up to
+// 5s, before the SDK falls back to the legacy fingerprint. From then on the
+// value never changes.
 func (c *Client) HWID() string {
-	return c.hwid
+	return c.deviceID()
 }
 
 // VerifyLicenseFile verifies a `.authforge` file (filesystem path or armored
@@ -395,7 +400,7 @@ func (c *Client) verifyLicenseFileText(text string, now time.Time) (*OfflineLice
 	return VerifyLicenseFile(text, VerifyLicenseFileOptions{
 		AppID:      c.appID,
 		PublicKeys: keys,
-		HWID:       c.hwid,
+		HWID:       c.deviceID(),
 		Now:        now,
 	})
 }
@@ -633,5 +638,5 @@ func (c *Client) CreateActivationRequest(opts ActivationRequestOptions) string {
 		licenseKey = c.licenseKey
 		c.mu.Unlock()
 	}
-	return FormatActivationRequest(c.appID, c.hwid, createdAt, machineName, osName, sdk, licenseKey)
+	return FormatActivationRequest(c.appID, c.deviceID(), createdAt, machineName, osName, sdk, licenseKey)
 }

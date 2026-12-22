@@ -53,7 +53,7 @@ func loadHWIDVectors(t *testing.T) hwidVectorFile {
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatalf("parse hwid_vectors.json: %v", err)
 	}
-	if vectors.Version != 2 || vectors.Prefix != hwidV2Prefix {
+	if vectors.Version != 3 || vectors.Prefix != hwidV2Prefix {
 		t.Fatalf("unexpected vectors header: version=%d prefix=%q", vectors.Version, vectors.Prefix)
 	}
 	if len(vectors.HWID) == 0 || len(vectors.Normalize) == 0 || len(vectors.Ioreg) == 0 || len(vectors.RegQuery) == 0 {

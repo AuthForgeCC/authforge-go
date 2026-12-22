@@ -80,10 +80,11 @@ func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, e
 	body := c.withAppSecret(map[string]interface{}{
 		"appId":      c.appID,
 		"licenseKey": trimmedLicense,
-		"hwid":       c.hwid,
+		"hwid":       c.deviceID(),
 		"nonce":      nonce,
 	})
 	c.addAppVersion(body)
+	c.addHwidReport(body)
 
 	// Same retry policy as Login; failures are returned, never sent to
 	// OnFailure, so a refused activation can't trigger an app's exit path.
@@ -95,7 +96,7 @@ func (c *Client) activateOffline(licenseKey, path string) (*offlineActivation, e
 		// A refusal the server signed (the kill switch) is read as for Login.
 		return nil, c.failureFrom(response, refusedRequest{
 			licenseKey: trimmedLicense,
-			hwid:       c.hwid,
+			hwid:       c.deviceID(),
 			nonce:      sentNonce(body, nonce),
 		})
 	}

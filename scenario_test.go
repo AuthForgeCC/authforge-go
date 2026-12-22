@@ -431,6 +431,7 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 
 	seenNonces := map[string]bool{}
 	firstHWID := ""
+	firstHwidSource := ""
 	windowChecks := 0
 	killSwitchChecks, killSwitchMessages := 0, 0
 	for index, step := range sc.Steps {
@@ -490,6 +491,14 @@ func runScenario(t *testing.T, file *scenarioFile, sc scenarioCase) {
 					ok = value == file.App.LicenseKey
 				case "$hwid":
 					ok = value == firstHWID && firstHWID != ""
+				case "$hwidSource":
+					// One of the three words, and the same in every request
+					// of the scenario that carries it.
+					source, isString := value.(string)
+					if firstHwidSource == "" {
+						firstHwidSource = source
+					}
+					ok = isString && isReportWord(hwidReportSources, source) && source == firstHwidSource
 				case "$token":
 					ok = value == got.token && got.token != ""
 				case "$nonce":
