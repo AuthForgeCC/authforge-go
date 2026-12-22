@@ -13,6 +13,7 @@
 
 - **`ErrorCode(err)` is `signature_mismatch` when `Login` or `ValidateLicense` got an answer with an invalid signature**, as documented. It was `""`, although the same code was reported for a signed answer that names another device or license and for a check-in. The error itself is unchanged: it is still `ErrSignatureMismatch`.
 - **`Logout` no longer waits for itself** when a background callback (`OnHeartbeatFailure`, `OnFailure`) logs out, logs in again, and calls `Logout` once more while the new session's background check is or was in a callback.
+- **A refusal that the server signed is never a session.** A refusal such as the kill switch's says `"status":"failed"` inside its signed payload. `Login`, `ValidateLicense`, a renewal and a check-in now refuse such a payload with `unexpected_response`, whatever the unsigned `status` beside the payload says: that one can be changed on the way. Such an answer was already refused, with `missing_session_token`, because it holds no session token; the refusal no longer rests on that. `unexpected_response` is a transient code, so a check-in or a renewal that gets such an answer keeps the session it has.
 
 ## 3.1.0
 

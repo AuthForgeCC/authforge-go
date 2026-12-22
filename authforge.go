@@ -1399,6 +1399,15 @@ func (c *Client) applySignedResponse(
 		}
 	}
 
+	// A refusal the server signed (the kill switch, a sign-out) says
+	// "status":"failed" inside the payload. It is never a session, whatever
+	// the unsigned status beside the payload says: that one can be changed on
+	// the way. It is no verdict on the license either, so the code is a
+	// transient one.
+	if signedStatus, isString := payload["status"].(string); isString && strings.EqualFold(strings.TrimSpace(signedStatus), "failed") {
+		return nil, newError("unexpected_response", "authforge: unexpected_response: the signed payload is a refusal, the answer says success")
+	}
+
 	sessionToken := valueAsString(payload["sessionToken"])
 	if sessionToken == "" {
 		return nil, newError("missing_session_token", "authforge: missing session token")

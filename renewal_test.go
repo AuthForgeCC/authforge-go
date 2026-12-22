@@ -22,11 +22,14 @@ import (
 // renewReply is one scripted answer of renewServer. With status zero the
 // answer is a signed session (changed by edit, when set); otherwise status
 // and body are sent as they are. A reply with hold waits until it is closed.
+// A reply with signed is the payload that function returns for the request,
+// signed by the server's key, beside the unsigned members it returns.
 type renewReply struct {
 	status int
 	body   string
 	edit   func(payload map[string]interface{})
 	hold   chan struct{}
+	signed func(request map[string]interface{}) (payload, unsigned map[string]interface{})
 }
 
 // renewServer answers /auth/validate, /auth/heartbeat and /auth/renew with
@@ -72,6 +75,15 @@ func newRenewServer(t *testing.T) *renewServer {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
+		if reply.signed != nil {
+			payload, answer := reply.signed(body)
+			encoded, _ := json.Marshal(payload)
+			payloadB64 := base64.StdEncoding.EncodeToString(encoded)
+			answer["payload"] = payloadB64
+			answer["signature"] = base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, []byte(payloadB64)))
+			_ = json.NewEncoder(w).Encode(answer)
+			return
+		}
 		if reply.status != 0 {
 			w.WriteHeader(reply.status)
 			_, _ = w.Write([]byte(reply.body))
