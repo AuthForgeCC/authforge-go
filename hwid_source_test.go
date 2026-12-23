@@ -737,3 +737,203 @@ func TestHwidOnThisMachine(t *testing.T) {
 		t.Fatalf("source %q", client.HwidSource())
 	}
 }
+
+// stubHostname replaces the host name of the legacy fingerprint.
+func stubHostname(t *testing.T, name string, err error) {
+	t.Helper()
+	previous := legacyHostname
+	legacyHostname = func() (string, error) { return name, err }
+	t.Cleanup(func() { legacyHostname = previous })
+}
+
+// How the inputs of the legacy fingerprint are read, as 3.2.0 read them:
+// the host name exactly as the OS gives it, the address of the first
+// interface that has one (whatever its state and its flags) in Go's text
+// form, the fixed words when a read fails, and the material
+// host|os|arch|mac. A change to any of these gives every machine on the
+// fallback another HWID.
+func TestLegacyFingerprintInputsAreReadAsIn320(t *testing.T) {
+	osWord, ok := map[string]string{"windows": "windows", "linux": "linux", "darwin": "darwin"}[runtime.GOOS]
+	if !ok {
+		t.Skipf("no pinned word for GOOS %q", runtime.GOOS)
+	}
+	archWord, ok := map[string]string{"amd64": "amd64", "arm64": "arm64", "386": "386"}[runtime.GOARCH]
+	if !ok {
+		t.Skipf("no pinned word for GOARCH %q", runtime.GOARCH)
+	}
+	loopback := net.Interface{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback}
+	// Not up, and listed before the interface that is: it is still the one taken.
+	down := net.Interface{Index: 2, Name: "wlan0", HardwareAddr: net.HardwareAddr{0xAA, 0xBB, 0xCC, 0x0D, 0x0E, 0x0F}}
+	up := net.Interface{Index: 3, Name: "eth0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagRunning, HardwareAddr: net.HardwareAddr{0x02, 0x42, 0xAC, 0x11, 0x00, 0x02}}
+	loopbackWithAddress := net.Interface{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback, HardwareAddr: net.HardwareAddr{0x00, 0x00, 0x5E, 0x00, 0x53, 0x01}}
+	eui64 := net.Interface{Index: 4, Name: "ib0", Flags: net.FlagUp, HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x5E, 0x10, 0x00, 0x00, 0x00, 0x01}}
+	zeros := net.Interface{Index: 5, Name: "dummy0", Flags: net.FlagUp, HardwareAddr: net.HardwareAddr{0, 0, 0, 0, 0, 0}}
+
+	for _, tc := range []struct {
+		name          string
+		hostname      string
+		hostnameErr   error
+		interfaces    []net.Interface
+		interfacesErr error
+		host          string // the host part of the material
+		mac           string // the mac part of the material
+		address       string
+	}{
+		{"host_name_as_the_OS_gives_it", "Build-Host.Example", nil, []net.Interface{up}, nil, "Build-Host.Example", "02:42:ac:11:00:02", "found"},
+		{"host_name_is_not_trimmed_or_folded", " DESKTOP-ÄB1 ", nil, []net.Interface{up}, nil, " DESKTOP-ÄB1 ", "02:42:ac:11:00:02", "found"},
+		{"host_name_unreadable", "ignored", errors.New("no host name"), []net.Interface{up}, nil, "hostname-unavailable", "02:42:ac:11:00:02", "found"},
+		{"host_name_empty", "", nil, []net.Interface{up}, nil, "hostname-unavailable", "02:42:ac:11:00:02", "found"},
+		{"first_interface_with_an_address_in_the_listed_order", "h", nil, []net.Interface{loopback, down, up}, nil, "h", "aa:bb:cc:0d:0e:0f", "found"},
+		{"listed_order_not_index_or_name", "h", nil, []net.Interface{up, down}, nil, "h", "02:42:ac:11:00:02", "found"},
+		{"a_loopback_that_has_an_address_is_taken", "h", nil, []net.Interface{loopbackWithAddress, up}, nil, "h", "00:00:5e:00:53:01", "found"},
+		{"an_address_of_eight_octets", "h", nil, []net.Interface{eui64, up}, nil, "h", "02:00:5e:10:00:00:00:01", "found"},
+		{"an_address_of_zeros_is_taken_as_it_is", "h", nil, []net.Interface{loopback, zeros, up}, nil, "h", "00:00:00:00:00:00", "none"},
+		{"no_interface_has_an_address", "h", nil, []net.Interface{loopback}, nil, "h", "mac-unavailable", "none"},
+		{"interfaces_unreadable", "h", nil, []net.Interface{up}, errors.New("no netlink"), "h", "mac-unavailable", "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubHostname(t, tc.hostname, tc.hostnameErr)
+			stubInterfaces(t, tc.interfaces, tc.interfacesErr)
+			material := tc.host + "|" + osWord + "|" + archWord + "|" + tc.mac
+			sum := sha256.Sum256([]byte(material))
+			want := hex.EncodeToString(sum[:])
+			fingerprint, address := legacyFingerprintWithAddress()
+			if fingerprint != want || address != tc.address {
+				t.Fatalf("got (%s, %s), want (%s, %s) for the material %q", fingerprint, address, want, tc.address, material)
+			}
+
+			// And through a client: the HWID is the hash of "legacy:" and
+			// that fingerprint, with the app id, as hwid_vectors.json pins it.
+			stubMachineIDReads(t, readFailed("no machine id source on plan9", hwidReasonNoSource), readFailed("no machine id source on plan9", hwidReasonNoSource))
+			client, _ := newClientForHWID(t, "")
+			if got := client.HWID(); got != hwidFromMachineID("hwid-app", "legacy:"+want) {
+				t.Fatalf("HWID = %s, want the one of the material %q", got, material)
+			}
+		})
+	}
+}
+
+// Known answers, computed outside this package (sha256 of the material, as
+// lower-case hex), so that the hash and its text form are pinned too.
+func TestLegacyFingerprintKnownAnswer(t *testing.T) {
+	want, ok := map[string]string{
+		// pinned-host|linux|amd64|02:42:ac:11:00:02
+		"linux/amd64": "8e7a26f4d51192345860e7f473c29e27a731f40e78977a74856c32b6b3e52368",
+		// pinned-host|windows|amd64|02:42:ac:11:00:02
+		"windows/amd64": "2b361eae0dbd788e120abbc0fc57b39f3eeb58c51950af4da9e3383ef558e2b6",
+		// pinned-host|darwin|arm64|02:42:ac:11:00:02
+		"darwin/arm64": "a7fee185e4aadfc51ba0d6bfccc0afb703e6bcb4ecf07c08119a9b361d096f6a",
+	}[runtime.GOOS+"/"+runtime.GOARCH]
+	if !ok {
+		t.Skipf("no known answer for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	stubHostname(t, "pinned-host", nil)
+	stubInterfaces(t, []net.Interface{testInterface}, nil)
+	if got := legacyFingerprint(); got != want {
+		t.Fatalf("legacyFingerprint = %s, want %s", got, want)
+	}
+}
+
+// hwidAskingWriter is a stderr whose owner adds the device ID to each line:
+// every write asks the client for its HWID and its source.
+type hwidAskingWriter struct {
+	mu     sync.Mutex
+	client *Client
+	lines  []string
+	seen   []string
+}
+
+func (w *hwidAskingWriter) Write(p []byte) (int, error) {
+	seen := w.client.HwidSource() + "|" + w.client.HWID()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.lines = append(w.lines, string(p))
+	w.seen = append(w.seen, seen)
+	return len(p), nil
+}
+
+// The fallback warning is written after the HWID is settled, never while it
+// is being settled: a writer that asks the client for its HWID gets the
+// settled value. Written inside the settling, this test hangs on the once
+// and fails by its deadline.
+func TestFallbackWarningIsWrittenAfterTheHwidIsSettled(t *testing.T) {
+	stubMachineIDReads(t, readFailed("ioreg: no answer within 5s", hwidReasonTimeout), readFailed("ioreg: no answer within 5s", hwidReasonTimeout))
+	stubInterfaces(t, []net.Interface{testInterface}, nil)
+	writer := &hwidAskingWriter{}
+	previous := defaultStderr
+	defaultStderr = writer
+	client, err := New(Config{AppID: "hwid-app", AppSecret: "secret", PublicKey: loadVectors(t).PublicKey})
+	defaultStderr = previous
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	writer.client = client
+
+	for _, use := range []func() string{
+		client.HWID,
+		client.HwidSource,
+		func() string { return client.CreateActivationRequest(ActivationRequestOptions{}) },
+	} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			use()
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("a call that needs the HWID did not return: the warning is written while the HWID is being settled")
+		}
+	}
+
+	legacy := hwidFromMachineID("hwid-app", legacyMachineIDPrefix+legacyFingerprint())
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if len(writer.lines) != 1 || writer.lines[0] != fallbackWarningFor("ioreg: no answer within 5s") {
+		t.Fatalf("stderr received %q, want the one warning", writer.lines)
+	}
+	if want := "legacy|" + legacy; writer.seen[0] != want {
+		t.Fatalf("the writer saw %q, want the settled %q", writer.seen[0], want)
+	}
+}
+
+// A Client that New did not build has no HWID and no source, as in 3.2.0;
+// asking for them must not panic.
+func TestZeroValueClientHasNoHWID(t *testing.T) {
+	var zero Client
+	if got := zero.HWID(); got != "" {
+		t.Fatalf("HWID of a zero-value Client = %q, want \"\"", got)
+	}
+	if got := zero.HwidSource(); got != "" {
+		t.Fatalf("HwidSource of a zero-value Client = %q, want \"\"", got)
+	}
+	pointer := &Client{}
+	if pointer.HWID() != "" || pointer.HwidSource() != "" {
+		t.Fatalf("a &Client{} has HWID %q and source %q", pointer.HWID(), pointer.HwidSource())
+	}
+	if fields := pointer.hwidState.reportFields(); fields != nil {
+		t.Fatalf("a zero-value Client reports %v", fields)
+	}
+}
+
+// With nothing replaced: the fingerprint is built from this machine's own
+// host name (os.Hostname) and interfaces (net.Interfaces).
+func TestLegacyFingerprintReadsThisMachine(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		hostname = "hostname-unavailable"
+	}
+	mac := "mac-unavailable"
+	if interfaces, err := net.Interfaces(); err == nil {
+		for _, iface := range interfaces {
+			if len(iface.HardwareAddr) > 0 {
+				mac = iface.HardwareAddr.String()
+				break
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(hostname + "|" + runtime.GOOS + "|" + runtime.GOARCH + "|" + mac))
+	if got, want := legacyFingerprint(), hex.EncodeToString(sum[:]); got != want {
+		t.Fatalf("legacyFingerprint = %s, want %s (host name %q, address %q)", got, want, hostname, mac)
+	}
+}

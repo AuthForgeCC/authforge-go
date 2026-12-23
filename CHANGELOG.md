@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+### Changed: check this when upgrading
+
+- **A computer that was on its fallback HWID only because of a failed first read changes HWID once.** A computer on which 3.2.0 could not read the machine id when the client was created, but on which the read at the first use works, was on its fallback HWID with 3.2.0 and has its machine-id HWID from 3.3.0. On a license with a free seat it takes one more seat. On a license with no free seat it is refused with `hwid_mismatch` until the license's HWIDs are reset: by you in the dashboard or through the Developer API, or by the customer in the self-service portal. After that it stays on the machine id. This should be rare: it needs a machine id read that failed at every start of the app and works a moment later. A machine on which the machine id cannot be read at the first use either keeps its HWID: the legacy fingerprint and how its inputs are read are unchanged.
+- **The first call that needs the HWID can block where `New` could not read the machine id.** On macOS that call runs `ioreg` once more and waits up to 5 seconds for it (in `New`, as before, up to 2 seconds and then up to 5). On Linux and Windows the second read is a file read or a registry read and does not wait. When the second read fails too, the fallback fingerprint is built from the host name and the network interfaces, with no command and no wait.
+- **The fallback warning is written at the first use, not by `New`**, and after the HWID is decided: something that receives the SDK's stderr and asks the client for its HWID gets the decided value.
+- `HWID()` and `HwidSource()` on a `Client` that `New` did not build (a zero value) return `""`, as before.
+
 ### Fixes
 
 - **A slow start no longer gives a computer a second HWID.** When the OS machine id could not be read in `New` (on macOS `ioreg` did not answer in time, for example at logon; on Linux the machine id file was not there yet), the SDK fell back to the legacy fingerprint at once, and the license server saw a second device: a license with one seat answered `hwid_mismatch`, and one with free seats lost a seat. The client now decides nothing in `New` in that case. The first call that needs the HWID (`Login`, `ValidateLicense`, `HWID`, `HwidSource`, `CreateActivationRequest`, a license file check, `ActivateOffline`, `SelfBan`) reads the machine id once more (on macOS one `ioreg` run of up to 5 seconds) and uses it when that read works. Only when it fails too does the SDK fall back, and the warning on stderr is written then, not by `New`. A client whose first read works behaves as before, and a HWID never changes during the life of a client. Several goroutines may make that first call at once: the read happens once.
-- The legacy fingerprint itself is unchanged: a machine that was on it stays on the same HWID.
 
 ### Added
 

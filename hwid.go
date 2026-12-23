@@ -169,10 +169,27 @@ func newHWIDState(appID, override string, stderr io.Writer) *hwidState {
 	return state
 }
 
+// noHWIDState is what a Client that New did not build has: no HWID and no
+// source, as in 3.2.0, where both were the zero value of their fields.
+var noHWIDState = func() *hwidState {
+	state := &hwidState{}
+	state.once.Do(func() {})
+	return state
+}()
+
 // settle fixes a pending HWID: one more read of the machine id, then the
 // legacy fingerprint and its warning. Safe for concurrent use; the read
-// happens once.
+// happens once. On the nil state of a zero-value Client it is the empty,
+// settled state.
+//
+// The warning is written after the once is released, by the call that
+// settled, so it is written once per client and nothing that receives it can
+// wait for this client's HWID while the HWID waits for it.
 func (s *hwidState) settle() *hwidState {
+	if s == nil {
+		return noHWIDState
+	}
+	warning := ""
 	s.once.Do(func() {
 		late := machineIDReader(true)
 		if late.id != "" {
@@ -185,15 +202,18 @@ func (s *hwidState) settle() *hwidState {
 		if !isReportWord(hwidReportReasons, s.reason) {
 			s.reason = hwidReasonError
 		}
-		fmt.Fprintf(s.stderr, "AuthForge: could not read the OS machine id (%s); using the legacy fingerprint as the HWID\n", late.reason)
+		warning = fmt.Sprintf("AuthForge: could not read the OS machine id (%s); using the legacy fingerprint as the HWID\n", late.reason)
 	})
+	if warning != "" && s.stderr != nil {
+		fmt.Fprint(s.stderr, warning)
+	}
 	return s
 }
 
 // reportFields are the fields of hwidReportFields for the settled HWID.
 func (s *hwidState) reportFields() map[string]string {
-	s.settle()
-	return hwidReportFields(s.source, s.read, s.reason, s.address)
+	settled := s.settle()
+	return hwidReportFields(settled.source, settled.read, settled.reason, settled.address)
 }
 
 // hwidFromMachineID hashes an already-normalized machine id (or a "legacy:" id).
@@ -374,9 +394,12 @@ func readIoregPlatformUUID(timeout time.Duration, attempt int) machineIDRead {
 	return machineIDRead{id: id, attempt: attempt}
 }
 
-// legacyInterfaces lists the network interfaces for the legacy fingerprint;
-// only tests replace it.
-var legacyInterfaces = net.Interfaces
+// legacyInterfaces lists the network interfaces and legacyHostname reads the
+// host name for the legacy fingerprint; only tests replace them.
+var (
+	legacyInterfaces = net.Interfaces
+	legacyHostname   = os.Hostname
+)
 
 // legacyFingerprint is the pre-2.0 HWID, kept unchanged only as the fallback when
 // no OS machine id is readable.
@@ -390,7 +413,7 @@ func legacyFingerprint() string {
 // address ("found") or none: the "mac-unavailable" constant, or an address
 // of zeros only.
 func legacyFingerprintWithAddress() (fingerprint string, address string) {
-	hostname, err := os.Hostname()
+	hostname, err := legacyHostname()
 	if err != nil || hostname == "" {
 		hostname = "hostname-unavailable"
 	}

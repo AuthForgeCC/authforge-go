@@ -708,7 +708,8 @@ func (c *Client) wallTime() time.Time {
 // fingerprint, used when no machine id was readable in New and again at the
 // first use of the HWID; a warning on stderr then says why) or
 // HwidSourceOverride ("override", Config.HWIDOverride). Like HWID, the
-// first call may read the machine id once more.
+// first call may read the machine id once more, and a Client that New did
+// not build has no source: "".
 func (c *Client) HwidSource() string {
 	return c.hwidState.settle().source
 }

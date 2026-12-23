@@ -332,7 +332,7 @@ func VerifyLicenseFile(file string, opts VerifyLicenseFileOptions) (*OfflineLice
 // When New could not read the OS machine id, the first call that needs the
 // HWID (this one included) reads it once more, which on macOS can take up to
 // 5s, before the SDK falls back to the legacy fingerprint. From then on the
-// value never changes.
+// value never changes. A Client that New did not build has no HWID: "".
 func (c *Client) HWID() string {
 	return c.deviceID()
 }
